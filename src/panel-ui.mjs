@@ -10,98 +10,179 @@ export function renderPanelHtml(panelToken, port) {
 <title>ChatGPT 2FA 自动登录</title>
 <style>
   :root {
-    --bg: #18181b;
-    --card: #1f1f23;
-    --fg: #f4f4f5;
-    --fg-2: #d4d4d8;
-    --muted: #a1a1aa;
-    --line: rgba(255,255,255,0.12);
-    --accent: #3b82f6;
-    --accent-fg: #ffffff;
-    --green: #22c55e;
-    --red: #ef4444;
-    --amber: #f59e0b;
-    --font: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --bg: #141417;
+    --card: #1b1b20;
+    --pane: #1b1b20;
+    --fg: #ececef;
+    --fg-2: #c4c4cc;
+    --muted: #8b8b96;
+    --faint: #5e5e68;
+    --line: rgba(255, 255, 255, 0.09);
+    --accent: #90a4ff;
+    --accent-soft: rgba(144, 164, 255, 0.14);
+    --accent-fg: #12131a;
+    --green: #34d399;
+    --red: #f87171;
+    --amber: #fbbf24;
+    --font: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     --code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --surface: color-mix(in srgb, var(--fg) 4%, transparent);
+    --surface-hover: color-mix(in srgb, var(--fg) 7.5%, transparent);
+    --field-bg: color-mix(in srgb, var(--fg) 3%, transparent);
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
   body {
     font: 12.5px/1.5 var(--font);
     color: var(--fg);
-    padding: 12px 14px;
+    padding: 12px 14px 10px;
   }
   .stack { display: flex; flex-direction: column; gap: 10px; }
   .hint { color: var(--muted); font-size: 11.5px; margin: 0; }
+
+  /* Magpie-style inset field */
   textarea {
     width: 100%;
-    min-height: 68px;
+    min-height: 62px;
     resize: vertical;
     padding: 8px 10px;
     border-radius: 7px;
     border: 1px solid var(--line);
-    background: var(--bg);
+    background: var(--field-bg);
     color: var(--fg);
-    font: 12px/1.45 var(--code);
+    font: 12px/1.5 var(--code);
     outline: none;
+    transition: border-color 0.14s ease, background 0.14s ease;
   }
-  textarea:focus { border-color: var(--accent); }
-  textarea::placeholder { color: var(--muted); opacity: 0.78; }
-  .row {
+  textarea:hover { border-color: color-mix(in srgb, var(--fg) 18%, transparent); }
+  textarea:focus {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--fg) 4.5%, transparent);
+  }
+  textarea::placeholder { color: var(--faint); }
+
+  /* Action toolbar */
+  .toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
-  select {
-    height: 28px;
-    padding: 0 8px;
-    border-radius: 6px;
+  .grow { flex: 1; min-width: 8px; }
+
+  /* Magpie-style segmented pill control (replaces ugly native <select>) */
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--surface);
     border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--fg);
-    font: 12px var(--font);
-    outline: none;
+    gap: 2px;
   }
-  button {
-    height: 28px;
-    padding: 0 11px;
-    border-radius: 6px;
-    border: 1px solid var(--line);
+  .seg button {
+    height: 23px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 5px;
     background: transparent;
+    color: var(--muted);
+    font: 11.5px/1 var(--font);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .seg button:hover:not(.on) { color: var(--fg); }
+  .seg button.on {
+    background: color-mix(in srgb, var(--fg) 12%, transparent);
     color: var(--fg);
+    font-weight: 500;
+  }
+  .seg.mini button {
+    height: 21px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  /* Magpie-style flat buttons */
+  .btn {
+    height: 27px;
+    padding: 0 11px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--fg-2);
     font: 12px/1 var(--font);
     cursor: pointer;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 5px;
     white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
   }
-  button:hover:not(:disabled) { border-color: var(--accent); color: var(--fg); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  button.primary {
+  .btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: color-mix(in srgb, var(--fg) 20%, transparent);
+    color: var(--fg);
+  }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn.primary {
     background: var(--accent);
-    border-color: var(--accent);
+    border-color: transparent;
     color: var(--accent-fg);
     font-weight: 500;
   }
-  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
-  button.link {
-    height: auto;
-    padding: 2px 6px;
-    border: 0;
-    color: var(--accent);
-    font-size: 11.5px;
+  .btn.primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 90%, white 10%);
+    border-color: transparent;
+    color: var(--accent-fg);
   }
-  button.link:hover:not(:disabled) { text-decoration: underline; }
-  button.link.danger { color: var(--red); }
-  button.link.muted { color: var(--muted); }
+  .btn.accent-soft {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    color: var(--accent);
+  }
+  .btn.accent-soft:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent);
+  }
+
+  /* Magpie-style bare text action links */
+  .link {
+    height: auto;
+    padding: 2px 5px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--fg-2);
+    font: 11.5px/1.2 var(--font);
+    cursor: pointer;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .link:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--surface);
+  }
+  .link:disabled { opacity: 0.4; cursor: not-allowed; }
+  .link.accent { color: var(--accent); }
+  .link.accent:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent); }
+  .link.danger { color: var(--muted); }
+  .link.danger:hover:not(:disabled) { color: var(--red); background: color-mix(in srgb, var(--red) 10%, transparent); }
+  .link.muted { color: var(--muted); }
+  .link.on { color: var(--accent); background: var(--accent-soft); }
+
+  /* Magpie-style custom checkboxes */
   .checks {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 14px;
-    padding-top: 2px;
   }
   label.chk {
     display: inline-flex;
@@ -112,79 +193,153 @@ export function renderPanelHtml(panelToken, port) {
     font-size: 12px;
     user-select: none;
   }
-  label.chk input { accent-color: var(--accent); margin: 0; }
-  .grow { flex: 1; }
+  label.chk:hover { color: var(--fg); }
+  label.chk input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    border-radius: 3.5px;
+    border: 1px solid color-mix(in srgb, var(--fg) 26%, transparent);
+    background: var(--field-bg);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  label.chk input[type="checkbox"]:hover {
+    border-color: color-mix(in srgb, var(--fg) 42%, transparent);
+  }
+  label.chk input[type="checkbox"]:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  label.chk input[type="checkbox"]:checked::after {
+    content: "";
+    width: 8px;
+    height: 5px;
+    border-left: 1.7px solid var(--accent-fg);
+    border-bottom: 1.7px solid var(--accent-fg);
+    transform: rotate(-45deg) translate(0.5px, -0.5px);
+  }
+
+  /* Banners */
   .banner {
     padding: 7px 10px;
     border-radius: 7px;
-    font-size: 12px;
+    font-size: 11.5px;
+    line-height: 1.45;
     border: 1px solid var(--line);
-    background: var(--bg);
+    background: var(--surface);
+    color: var(--fg-2);
   }
-  .banner.ok { border-color: color-mix(in srgb, var(--green) 45%, transparent); color: var(--green); }
-  .banner.err { border-color: color-mix(in srgb, var(--red) 45%, transparent); color: var(--red); }
-  .banner.busy { border-color: color-mix(in srgb, var(--amber) 45%, transparent); color: var(--amber); }
-  .list {
+  .banner.ok {
+    background: color-mix(in srgb, var(--green) 10%, transparent);
+    border-color: color-mix(in srgb, var(--green) 28%, transparent);
+    color: var(--green);
+  }
+  .banner.err {
+    background: color-mix(in srgb, var(--red) 10%, transparent);
+    border-color: color-mix(in srgb, var(--red) 28%, transparent);
+    color: var(--red);
+  }
+  .banner.busy {
+    background: color-mix(in srgb, var(--amber) 10%, transparent);
+    border-color: color-mix(in srgb, var(--amber) 28%, transparent);
+    color: var(--amber);
+  }
+
+  /* Magpie-style hairline account list */
+  .list-wrap {
     border-top: 1px solid var(--line);
-    padding-top: 8px;
+    padding-top: 9px;
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
   .list-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    font-size: 11.5px;
+    gap: 6px;
+  }
+  .list-meta {
+    font-size: 11px;
     color: var(--muted);
+  }
+  .rows {
+    display: flex;
+    flex-direction: column;
   }
   .acct {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 5px 8px;
-    border-radius: 7px;
-    background: color-mix(in srgb, var(--bg) 72%, transparent);
-    border: 1px solid var(--line);
+    padding: 6px 6px;
+    border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+    border-radius: 0;
     min-width: 0;
+    transition: background 0.1s ease;
+  }
+  .acct:first-child { border-top: 0; }
+  .acct:hover {
+    background: var(--surface);
+    border-radius: 6px;
   }
   .dot {
-    width: 7px;
-    height: 7px;
+    width: 6.5px;
+    height: 6.5px;
     border-radius: 50%;
     flex: none;
-    background: var(--muted);
+    background: var(--faint);
   }
   .dot.ok { background: var(--green); }
   .dot.lapsed { background: var(--red); }
   .dot.busy, .dot.warn { background: var(--amber); }
+
   .acct-main { flex: 1; min-width: 0; }
-  .acct-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .acct-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
   .email {
+    font-size: 12px;
     font-weight: 500;
     color: var(--fg);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .chip {
+  .plan {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .pill {
     font-size: 10.5px;
+    line-height: 1.25;
     padding: 1px 6px;
     border-radius: 99px;
     border: 1px solid var(--line);
     color: var(--muted);
+    background: var(--surface);
   }
-  .chip.vault {
+  .pill.vault {
     color: var(--green);
-    border-color: color-mix(in srgb, var(--green) 40%, transparent);
+    background: color-mix(in srgb, var(--green) 11%, transparent);
+    border-color: color-mix(in srgb, var(--green) 26%, transparent);
   }
-  .chip.lapsed {
+  .pill.lapsed {
     color: var(--red);
-    border-color: color-mix(in srgb, var(--red) 40%, transparent);
+    background: color-mix(in srgb, var(--red) 11%, transparent);
+    border-color: color-mix(in srgb, var(--red) 28%, transparent);
   }
-  .chip.warn {
+  .pill.warn {
     color: var(--amber);
-    border-color: color-mix(in srgb, var(--amber) 40%, transparent);
+    background: color-mix(in srgb, var(--amber) 11%, transparent);
+    border-color: color-mix(in srgb, var(--amber) 28%, transparent);
   }
   .acct-sub {
     font-size: 11px;
@@ -194,21 +349,31 @@ export function renderPanelHtml(panelToken, port) {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .acct-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+  .acct-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+  .tag-none {
+    font-size: 11px;
+    color: var(--faint);
+    padding-right: 4px;
+  }
 </style>
 </head>
 <body>
 <div class="stack" id="root">
-  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA 密钥（支持多行，每行一个）&#10;格式示例：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
+  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA 密钥（支持多行，每行一个）&#10;例如：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
 
-  <div class="row">
-    <select id="mode" title="无痕浏览器登录方式">
-      <option value="autofill">无痕自动填表（推荐）</option>
-      <option value="manual">纯原生无痕 + 剪贴板</option>
-    </select>
-    <button type="button" class="primary" id="btnLogin">无痕登录并导入</button>
-    <button type="button" id="btnSave">仅保存凭据</button>
-    <button type="button" id="btnFixAll">一键补登掉线号</button>
+  <div class="toolbar">
+    <div class="seg" role="radiogroup" aria-label="无痕登录模式">
+      <button type="button" id="modeAutofill" class="on" title="独立无痕窗口自动填邮箱、密码和实时 6 位 2FA，遇到验证停下来等你手动点过">无痕自动填表</button>
+      <button type="button" id="modeManual" title="纯原生无痕窗口（无调试端口）+ 剪贴板辅助，风控最低">纯原生无痕</button>
+    </div>
+    <button type="button" class="btn primary" id="btnLogin">无痕登录并导入</button>
+    <button type="button" class="btn" id="btnSave">仅保存凭据</button>
+    <button type="button" class="btn" id="btnFixAll">一键补登掉线号</button>
   </div>
 
   <div class="checks">
@@ -221,18 +386,24 @@ export function renderPanelHtml(panelToken, port) {
       <span>即将到期提前重登</span>
     </label>
     <span class="grow"></span>
-    <button type="button" class="link muted" id="btnRefresh">刷新</button>
+    <span class="list-meta">DPAPI 加密 · 独立无痕</span>
   </div>
 
   <div id="busyBanner" class="banner busy" hidden></div>
   <div id="msgBanner" class="banner" hidden></div>
 
-  <div class="list">
+  <div class="list-wrap">
     <div class="list-head">
-      <span id="summary">正在读取 ChatGPT 账号与 DPAPI 凭据库…</span>
-      <span>DPAPI 加密 · 独立无痕窗口</span>
+      <div class="seg mini" id="filterSeg">
+        <button type="button" data-filter="all" class="on">全部</button>
+        <button type="button" data-filter="lapsed">已掉线</button>
+        <button type="button" data-filter="vault">已托管</button>
+      </div>
+      <span class="grow"></span>
+      <button type="button" class="link muted" id="btnMask" title="隐藏邮箱前缀，方便截图或录屏">打码</button>
+      <button type="button" class="link muted" id="btnRefresh">刷新</button>
     </div>
-    <div id="accounts" class="stack" style="gap:5px"></div>
+    <div id="accounts" class="rows"></div>
   </div>
 </div>
 
@@ -241,22 +412,32 @@ export function renderPanelHtml(panelToken, port) {
   const TOKEN = ${safeToken};
   const BASE = ${safeBase};
 
-  // Apply Magpie theme tokens passed via URL hash
+  function applyTheme(th) {
+    if (!th || typeof th !== "object") return;
+    document.documentElement.dataset.theme = th.dark ? "dark" : "light";
+    document.documentElement.style.colorScheme = th.dark ? "dark" : "light only";
+    const tokens = th.tokens || {};
+    for (const [k, v] of Object.entries(tokens)) {
+      if (v) document.documentElement.style.setProperty("--" + k, v);
+    }
+  }
+
+  // Initial theme from Magpie bridge via URL hash
   try {
     if (location.hash.length > 1) {
-      const th = JSON.parse(decodeURIComponent(location.hash.slice(1)));
-      if (th && typeof th === "object") {
-        document.documentElement.dataset.theme = th.dark ? "dark" : "light";
-        document.documentElement.style.colorScheme = th.dark ? "dark" : "light only";
-        const tokens = th.tokens || {};
-        for (const [k, v] of Object.entries(tokens)) {
-          if (v) document.documentElement.style.setProperty("--" + k, v);
-        }
-      }
+      applyTheme(JSON.parse(decodeURIComponent(location.hash.slice(1))));
     }
   } catch {}
 
-  // Keep Magpie parent iframe height synced seamlessly
+  // Live theme sync whenever user switches dark/light mode or accent color in Magpie
+  window.addEventListener("message", (ev) => {
+    const m = ev.data;
+    if (m && m.magpie === 1 && m.event === "theme" && m.data) {
+      applyTheme(m.data);
+    }
+  });
+
+  // Keep Magpie parent iframe height synced cleanly
   let lastH = -1;
   function sendHeight() {
     const h = Math.ceil(document.documentElement.scrollHeight || document.body.scrollHeight || 0);
@@ -269,24 +450,46 @@ export function renderPanelHtml(panelToken, port) {
     new ResizeObserver(sendHeight).observe(document.body);
   }
   window.addEventListener("load", sendHeight);
-  setTimeout(sendHeight, 60);
+  setTimeout(sendHeight, 50);
 
   const $ = (id) => document.getElementById(id);
   const tripletsEl = $("triplets");
-  const modeEl = $("mode");
+  const modeAutofillBtn = $("modeAutofill");
+  const modeManualBtn = $("modeManual");
   const btnLogin = $("btnLogin");
   const btnSave = $("btnSave");
   const btnFixAll = $("btnFixAll");
   const btnRefresh = $("btnRefresh");
+  const btnMask = $("btnMask");
   const chkAutoRelogin = $("chkAutoRelogin");
   const chkEnding = $("chkEnding");
   const busyBanner = $("busyBanner");
   const msgBanner = $("msgBanner");
-  const summaryEl = $("summary");
   const accountsEl = $("accounts");
+  const filterBtns = Array.from(document.querySelectorAll("#filterSeg button"));
 
+  let currentMode = "autofill";
+  let currentFilter = "all";
+  let maskEmails = false;
+  let lastData = null;
   let pollTimer = null;
   let confirmDeleteEmail = "";
+
+  function setModeUI(mode) {
+    currentMode = mode === "manual" ? "manual" : "autofill";
+    modeAutofillBtn.classList.toggle("on", currentMode === "autofill");
+    modeManualBtn.classList.toggle("on", currentMode === "manual");
+  }
+
+  function formatEmail(raw) {
+    const s = String(raw || "");
+    if (!maskEmails) return s;
+    const parts = s.split(" · ");
+    const addr = parts[0];
+    const at = addr.indexOf("@");
+    const masked = at > 2 ? addr.slice(0, 2) + "***" + addr.slice(at) : "***" + (at >= 0 ? addr.slice(at) : "");
+    return parts.length > 1 ? masked + " · " + parts.slice(1).join(" · ") : masked;
+  }
 
   function showMsg(text, kind) {
     if (!text) {
@@ -322,18 +525,19 @@ export function renderPanelHtml(panelToken, port) {
   }
 
   function renderStatus(data) {
+    lastData = data;
     const cfg = data.config || {};
     chkAutoRelogin.checked = cfg.autoRelogin !== false;
     chkEnding.checked = Boolean(cfg.reloginOnEnding);
-    if (cfg.autoFill === false && !tripletsEl.value) {
-      modeEl.value = "manual";
+    if (!tripletsEl.value) {
+      setModeUI(cfg.autoFill === false ? "manual" : "autofill");
     }
 
     const active = data.activeLock;
     const queueCount = Number(data.queueCount || 0);
     if (active && active.email) {
       busyBanner.textContent =
-        "正在为 " + active.email + " 拉起无痕窗口登录…" +
+        "正在为 " + formatEmail(active.email) + " 拉起无痕窗口登录…" +
         (queueCount > 0 ? "（队列还有 " + queueCount + " 个等待）" : "") +
         " 如出现人机验证、邮箱验证码或工作空间选择，请在无痕窗口中手动完成。";
       busyBanner.hidden = false;
@@ -345,26 +549,44 @@ export function renderPanelHtml(panelToken, port) {
 
     const rows = Array.isArray(data.accounts) ? data.accounts : [];
     const vaultCount = rows.filter((r) => r.hasVault).length;
+    const lapsedCount = rows.filter((r) => r.isLapsed).length;
     const lapsedVaultCount = rows.filter((r) => r.isLapsed && r.hasVault).length;
-    const lapsedTotal = rows.filter((r) => r.isLapsed).length;
 
-    summaryEl.textContent =
-      "共 " + rows.length + " 个账号 · 已加密托管 " + vaultCount + " 个" +
-      (lapsedTotal > 0 ? " · 掉线 " + lapsedTotal + " 个" : "");
+    for (const b of filterBtns) {
+      const f = b.dataset.filter;
+      b.classList.toggle("on", f === currentFilter);
+      if (f === "all") b.textContent = "全部 " + rows.length;
+      else if (f === "lapsed") b.textContent = "已掉线 " + lapsedCount;
+      else if (f === "vault") b.textContent = "已托管 " + vaultCount;
+    }
+
     btnFixAll.textContent = lapsedVaultCount > 0 ? ("一键补登掉线号 (" + lapsedVaultCount + ")") : "一键补登掉线号";
     btnFixAll.disabled = lapsedVaultCount === 0;
+    btnFixAll.className = lapsedVaultCount > 0 ? "btn accent-soft" : "btn";
+
+    const visible = rows.filter((r) => {
+      if (currentFilter === "lapsed") return r.isLapsed;
+      if (currentFilter === "vault") return r.hasVault;
+      return true;
+    });
 
     accountsEl.replaceChildren();
-    if (rows.length === 0) {
+    if (visible.length === 0) {
       const empty = document.createElement("div");
       empty.className = "hint";
-      empty.textContent = "暂无已托管或 Codex 账号，可在上方粘贴 账号----密码----2FA 开始。";
+      empty.style.padding = "6px 2px";
+      empty.textContent =
+        currentFilter === "vault"
+          ? "还没有保存 2FA 凭据的账号，在上方粘贴 账号----密码----2FA 即可托管。"
+          : currentFilter === "lapsed"
+            ? "当前没有掉线的 ChatGPT 账号。"
+            : "暂无账号，在上方粘贴 账号----密码----2FA 即可开始。";
       accountsEl.append(empty);
       sendHeight();
       return;
     }
 
-    for (const r of rows) {
+    for (const r of visible) {
       const row = document.createElement("div");
       row.className = "acct";
 
@@ -381,40 +603,40 @@ export function renderPanelHtml(panelToken, port) {
 
       const em = document.createElement("span");
       em.className = "email";
-      em.textContent = r.displayUser || r.email;
+      em.textContent = formatEmail(r.displayUser || r.email);
       top.append(em);
 
       if (r.plan) {
         const pc = document.createElement("span");
-        pc.className = "chip";
-        pc.textContent = r.plan;
+        pc.className = "plan";
+        pc.textContent = r.plan === "team" ? "ChatGPT Team" : r.plan === "plus" ? "ChatGPT Plus" : r.plan;
         top.append(pc);
       }
       if (r.hasVault) {
         const vc = document.createElement("span");
-        vc.className = "chip vault";
+        vc.className = "pill vault";
         vc.textContent = "已存 2FA";
         top.append(vc);
       }
       if (r.isLapsed) {
         const lc = document.createElement("span");
-        lc.className = "chip lapsed";
+        lc.className = "pill lapsed";
         lc.textContent = "已掉线";
         top.append(lc);
       } else if (!r.inCodex) {
         const nc = document.createElement("span");
-        nc.className = "chip warn";
+        nc.className = "pill warn";
         nc.textContent = "未入池";
         top.append(nc);
       }
       if (r.paused) {
         const sc = document.createElement("span");
-        sc.className = "chip warn";
-        sc.textContent = "自动重试已暂停";
+        sc.className = "pill warn";
+        sc.textContent = "重试已暂停";
         top.append(sc);
       } else if (r.cooldownLeftMin > 0) {
         const cc = document.createElement("span");
-        cc.className = "chip warn";
+        cc.className = "pill warn";
         cc.textContent = "冷却 " + r.cooldownLeftMin + "m";
         top.append(cc);
       }
@@ -434,12 +656,12 @@ export function renderPanelHtml(panelToken, port) {
       if (r.hasVault) {
         const reloginBtn = document.createElement("button");
         reloginBtn.type = "button";
-        reloginBtn.className = "link";
+        reloginBtn.className = "link accent";
         reloginBtn.textContent = r.inCodex ? "无痕重登" : "无痕登录";
         reloginBtn.disabled = isBusy;
         reloginBtn.onclick = async () => {
           try {
-            showMsg("已触发 " + r.email + " 的独立无痕窗口登录…", "busy");
+            showMsg("已触发 " + formatEmail(r.email) + " 的独立无痕窗口登录…", "busy");
             await apiPost("/api/relogin", { email: r.email });
             startPolling();
             await refresh();
@@ -457,7 +679,7 @@ export function renderPanelHtml(panelToken, port) {
           resetBtn.onclick = async () => {
             try {
               await apiPost("/api/clear-cooldown", { email: r.email });
-              showMsg("已解除 " + r.email + " 的冷却/暂停状态", "ok");
+              showMsg("已解除 " + formatEmail(r.email) + " 的冷却/暂停状态", "ok");
               await refresh();
             } catch (e) {
               showMsg(e.message || String(e), "err");
@@ -479,7 +701,7 @@ export function renderPanelHtml(panelToken, port) {
           confirmDeleteEmail = "";
           try {
             await apiPost("/api/delete-vault", { email: r.email });
-            showMsg("已从本地 DPAPI 加密库删除 " + r.email + " 的密码与 2FA", "ok");
+            showMsg("已从本地 DPAPI 加密库删除 " + formatEmail(r.email) + " 的密码与 2FA", "ok");
             await refresh();
           } catch (e) {
             showMsg(e.message || String(e), "err");
@@ -488,7 +710,7 @@ export function renderPanelHtml(panelToken, port) {
         acts.append(delBtn);
       } else {
         const tip = document.createElement("span");
-        tip.className = "hint";
+        tip.className = "tag-none";
         tip.textContent = "未托管";
         acts.append(tip);
       }
@@ -504,7 +726,11 @@ export function renderPanelHtml(panelToken, port) {
       const data = await apiGet("/api/status");
       renderStatus(data);
     } catch (e) {
-      summaryEl.textContent = "无法连接本地插件服务：" + (e.message || e);
+      accountsEl.replaceChildren();
+      const errEl = document.createElement("div");
+      errEl.className = "hint";
+      errEl.textContent = "无法连接本地插件服务：" + (e.message || e);
+      accountsEl.append(errEl);
       sendHeight();
     }
   }
@@ -531,7 +757,7 @@ export function renderPanelHtml(panelToken, port) {
     try {
       const res = await apiPost("/api/enroll", {
         text: raw,
-        mode: modeEl.value,
+        mode: currentMode,
         loginNow,
       });
       if (res.saved?.length) tripletsEl.value = "";
@@ -539,7 +765,7 @@ export function renderPanelHtml(panelToken, port) {
       if (res.saved?.length) {
         parts.push(
           loginNow
-            ? ("已加密保存 " + res.saved.length + " 个账号，正在队列中拉起独立无痕窗口登录并导入 ChatGPT 池（完成后上方列表会自动或刷新后更新）。")
+            ? ("已加密保存 " + res.saved.length + " 个账号，正在队列中拉起独立无痕窗口登录并导入 ChatGPT 池。")
             : ("已加密保存 " + res.saved.length + " 个账号到本地 Windows DPAPI 凭据库，掉登录态时将自动拉起无痕重登。")
         );
       }
@@ -557,6 +783,21 @@ export function renderPanelHtml(panelToken, port) {
     }
   }
 
+  async function syncConfig() {
+    try {
+      await apiPost("/api/config", {
+        autoRelogin: chkAutoRelogin.checked,
+        autoFill: currentMode !== "manual",
+        reloginOnEnding: chkEnding.checked,
+      });
+      showMsg("设置已保存", "ok");
+    } catch (e) {
+      showMsg(e.message || String(e), "err");
+    }
+  }
+
+  modeAutofillBtn.onclick = () => { setModeUI("autofill"); syncConfig(); };
+  modeManualBtn.onclick = () => { setModeUI("manual"); syncConfig(); };
   btnLogin.onclick = () => submitEnroll(true);
   btnSave.onclick = () => submitEnroll(false);
   btnFixAll.onclick = async () => {
@@ -570,22 +811,19 @@ export function renderPanelHtml(panelToken, port) {
     }
   };
   btnRefresh.onclick = () => { confirmDeleteEmail = ""; refresh(); };
-
-  async function syncConfig() {
-    try {
-      await apiPost("/api/config", {
-        autoRelogin: chkAutoRelogin.checked,
-        autoFill: modeEl.value !== "manual",
-        reloginOnEnding: chkEnding.checked,
-      });
-      showMsg("设置已保存", "ok");
-    } catch (e) {
-      showMsg(e.message || String(e), "err");
-    }
+  btnMask.onclick = () => {
+    maskEmails = !maskEmails;
+    btnMask.classList.toggle("on", maskEmails);
+    if (lastData) renderStatus(lastData);
+  };
+  for (const b of filterBtns) {
+    b.onclick = () => {
+      currentFilter = b.dataset.filter;
+      if (lastData) renderStatus(lastData);
+    };
   }
   chkAutoRelogin.onchange = syncConfig;
   chkEnding.onchange = syncConfig;
-  modeEl.onchange = syncConfig;
 
   refresh();
 })();
