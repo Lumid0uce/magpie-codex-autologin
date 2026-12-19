@@ -1,0 +1,46 @@
+{
+  "name": "magpie-codex-autologin",
+  "version": "0.2.0",
+  "description": "Magpie plugin: embeds email----password----2FA incognito login & auto-relogin directly inside the built-in ChatGPT (Codex) provider editor, with Windows DPAPI encryption and onSignIn expiry hook.",
+  "type": "module",
+  "main": "./server.mjs",
+  "exports": {
+    ".": "./server.mjs"
+  },
+  "files": [
+    "hooks.mjs",
+    "server.mjs",
+    "panel/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "codex",
+    "chatgpt",
+    "totp"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lumid0uce/magpie-codex-autologin.git"
+  },
+  "homepage": "https://github.com/Lumid0uce/magpie-codex-autologin#readme",
+  "magpie": {
+    "name": "ChatGPT 2FA 自动登录",
+    "hooks": "./hooks.mjs",
+    "panels": [
+      {
+        "slot": "provider",
+        "title": "2FA Auto-Login",
+        "titles": {
+          "zh": "2FA 自动登录",
+          "zh-TW": "2FA 自動登入"
+        },
+        "file": "panel/index.html"
+      }
+    ]
+  }
+}

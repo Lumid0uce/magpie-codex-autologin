@@ -1,0 +1,142 @@
+import crypto from "node:crypto"
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+export function normalizeEmail(raw) {
+  let s = String(raw ?? "").trim()
+  // Strip Magpie display suffixes such as " · Team", " · Plus", " · Pro", " (alias)"
+  s = s.replace(/\s*[·•]\s*.*$/, "").replace(/\s*\([^)]*\)\s*$/, "").trim()
+  return s.toLowerCase()
+}
+
+export function cleanTotpSecret(raw) {
+  let s = String(raw ?? "").trim()
+  if (/^otpauth:\/\//i.test(s)) {
+    try {
+      const u = new URL(s)
+      const sec = u.searchParams.get("secret")
+      if (sec) s = sec
+    } catch {}
+  }
+  return s.replace(/[\s-]+/g, "").toUpperCase()
+}
+
+export function decodeBase32(secret) {
+  const cleaned = cleanTotpSecret(secret).replace(/=+$/, "")
+  if (!cleaned) throw new Error("2FA 密钥为空")
+  let bits = 0
+  let value = 0
+  const bytes = []
+  for (let i = 0; i < cleaned.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(cleaned[i])
+    if (idx === -1) {
+      throw new Error(`2FA 密钥包含非法 Base32 字符: '${cleaned[i]}'`)
+    }
+    value = (value << 5) | idx
+    bits += 5
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff)
+      bits -= 8
+    }
+  }
+  if (bytes.length < 8) {
+    throw new Error("2FA 密钥长度过短，请确认是有效的 Base32 TOTP 密钥")
+  }
+  return Buffer.from(bytes)
+}
+
+export function generateTotp(secret, nowMs = Date.now(), period = 30, digits = 6) {
+  const key = decodeBase32(secret)
+  const epochSec = Math.floor(nowMs / 1000)
+  const counter = Math.floor(epochSec / period)
+  const remainingSec = period - (epochSec % period)
+
+  const msg = Buffer.alloc(8)
+  msg.writeUInt32BE(Math.floor(counter / 0x100000000), 0)
+  msg.writeUInt32BE(counter >>> 0, 4)
+
+  const hmac = crypto.createHmac("sha1", key).update(msg).digest()
+  const offset = hmac[hmac.length - 1] & 0x0f
+  const binCode =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff)
+
+  const mod = 10 ** digits
+  const code = String(binCode % mod).padStart(digits, "0")
+  return { code, remainingSec, period, counter }
+}
+
+export async function waitFreshTotp(secret, minRemainingSec = 5, signal) {
+  const first = generateTotp(secret)
+  if (first.remainingSec >= minRemainingSec) return first
+  const waitMs = (first.remainingSec + 1) * 1000
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, waitMs)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException("Aborted", "AbortError"))
+    }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
+  })
+  return generateTotp(secret)
+}
+
+export function parseTripletLine(rawLine) {
+  const line = String(rawLine ?? "").trim()
+  if (!line) throw new Error("请输入 账号----密码----2FA")
+  const parts = line.split("----")
+  if (parts.length < 3) {
+    throw new Error("格式不正确，请使用：账号----密码----2FA密钥")
+  }
+  const email = parts[0].trim()
+  const totpRaw = parts[parts.length - 1].trim()
+  const password = parts.slice(1, -1).join("----")
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error(`邮箱格式不正确: ${email || "(空)"}`)
+  }
+  if (!password) {
+    throw new Error("密码不能为空")
+  }
+  const totpSecret = cleanTotpSecret(totpRaw)
+  // Validate Base32 decoding & TOTP generation upfront
+  decodeBase32(totpSecret)
+
+  return {
+    email: email.toLowerCase(),
+    displayEmail: email,
+    password,
+    totpSecret,
+  }
+}
+
+export function parseTripletBatch(text) {
+  const results = []
+  const errors = []
+  const lines = String(text ?? "").split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue
+    try {
+      results.push(parseTripletLine(trimmed))
+    } catch (e) {
+      errors.push({ line: i + 1, error: e?.message || String(e) })
+    }
+  }
+  return { results, errors }
+}
+
+export function validateTripletInput(value) {
+  try {
+    parseTripletLine(value)
+    return undefined
+  } catch (e) {
+    return e?.message || "格式不正确，请使用：账号----密码----2FA"
+  }
+}

@@ -1,0 +1,311 @@
+import crypto from "node:crypto"
+import http from "node:http"
+import { queryMagpieCodexAccounts } from "./oauth.mjs"
+import { renderPanelHtml } from "./panel-ui.mjs"
+import { appendLog, DEFAULT_PANEL_PORT } from "./paths.mjs"
+import { spawnReloginWorker } from "./spawn-worker.mjs"
+import {
+  clearAccountCooldown,
+  enqueueRelogin,
+  getAccountState,
+  readActiveLock,
+  readPluginOptions,
+  readState,
+  saveConfig,
+} from "./state.mjs"
+import { normalizeEmail, parseTripletBatch } from "./triplet.mjs"
+import { hasCredential, listVaultEntries, removeCredential, upsertCredential } from "./vault.mjs"
+
+let runningServer = null
+const panelToken = crypto.randomBytes(24).toString("hex")
+
+function resolvePort(options) {
+  const optPort = Number(options?.port || process.env.MAGPIE_CODEX_PANEL_PORT || DEFAULT_PANEL_PORT)
+  if (Number.isInteger(optPort) && optPort >= 1024 && optPort <= 65535) return optPort
+  return DEFAULT_PANEL_PORT
+}
+
+function isAllowedOrigin(req) {
+  const origin = req.headers.origin
+  if (!origin) return true
+  return origin === "null" || /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)
+}
+
+function isAllowedHost(req, port) {
+  const host = String(req.headers.host || "").toLowerCase()
+  return host === `127.0.0.1:${port}` || host === `localhost:${port}`
+}
+
+function setSecurityHeaders(req, res, port) {
+  const origin = req.headers.origin
+  if (origin === "null" || (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin))) {
+    res.setHeader("Access-Control-Allow-Origin", origin)
+    res.setHeader("Vary", "Origin")
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Panel-Token")
+  res.setHeader("X-Content-Type-Options", "nosniff")
+  res.setHeader("Referrer-Policy", "no-referrer")
+  res.setHeader("Cache-Control", "no-store")
+  res.setHeader(
+    "Content-Security-Policy",
+    `default-src 'self' 'unsafe-inline' http://127.0.0.1:${port}; connect-src 'self' http://127.0.0.1:${port}; frame-ancestors 'self' http://wails.localhost https://wails.localhost wails: http://127.0.0.1:* http://localhost:*`,
+  )
+}
+
+function readJsonBody(req, maxBytes = 256 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on("data", (chunk) => {
+      size += chunk.length
+      if (size > maxBytes) {
+        reject(new Error("请求体过大"))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim()
+        resolve(raw ? JSON.parse(raw) : {})
+      } catch {
+        reject(new Error("无效的 JSON 请求体"))
+      }
+    })
+    req.on("error", reject)
+  })
+}
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" })
+  res.end(JSON.stringify(obj))
+}
+
+function buildStatusPayload() {
+  const codexAccounts = queryMagpieCodexAccounts()
+  const vaultEntries = listVaultEntries()
+  const state = readState()
+  const activeLock = readActiveLock()
+  const config = readPluginOptions()
+  const now = Date.now()
+
+  const byEmail = new Map()
+  for (const a of codexAccounts) {
+    if (!a.email) continue
+    byEmail.set(a.email, {
+      email: a.email,
+      displayUser: a.user || a.email,
+      plan: a.plan || "",
+      inCodex: true,
+      active: Boolean(a.active),
+      isLapsed: Boolean(a.isLapsed),
+      hasVault: false,
+      mode: "autofill",
+    })
+  }
+
+  for (const v of vaultEntries) {
+    const existing = byEmail.get(v.email)
+    if (existing) {
+      existing.hasVault = true
+      existing.mode = v.mode || "autofill"
+    } else {
+      byEmail.set(v.email, {
+        email: v.email,
+        displayUser: v.email,
+        plan: v.expectedPlan || "",
+        inCodex: false,
+        active: false,
+        isLapsed: false,
+        hasVault: true,
+        mode: v.mode || "autofill",
+      })
+    }
+  }
+
+  const accounts = [...byEmail.values()].map((item) => {
+    const rec = getAccountState(item.email)
+    const cooldownLeftMin =
+      rec.cooldownUntil && rec.cooldownUntil > now
+        ? Math.max(1, Math.ceil((rec.cooldownUntil - now) / 60_000))
+        : 0
+    return {
+      ...item,
+      paused: Boolean(rec.paused),
+      cooldownLeftMin,
+      lastError: rec.lastError || "",
+      lastSuccessAt: rec.lastSuccessAt || "",
+    }
+  })
+
+  // Sort: lapsed first, then active, then vault-managed, then alphabetical
+  accounts.sort((a, b) => {
+    if (a.isLapsed !== b.isLapsed) return a.isLapsed ? -1 : 1
+    if (a.active !== b.active) return a.active ? -1 : 1
+    if (a.hasVault !== b.hasVault) return a.hasVault ? -1 : 1
+    return a.email.localeCompare(b.email)
+  })
+
+  return {
+    config,
+    activeLock,
+    queueCount: state.queue.length,
+    accounts,
+  }
+}
+
+export async function startPanelServer(options = {}) {
+  if (runningServer) return runningServer
+  const port = resolvePort(options)
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!isAllowedHost(req, port) || !isAllowedOrigin(req)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" })
+        res.end("Forbidden")
+        return
+      }
+      setSecurityHeaders(req, res, port)
+      if (req.method === "OPTIONS") {
+        res.writeHead(204)
+        res.end()
+        return
+      }
+
+      const url = new URL(req.url || "/", `http://127.0.0.1:${port}`)
+
+      if (req.method === "GET" && (url.pathname === "/panel" || url.pathname === "/")) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+        res.end(renderPanelHtml(panelToken, port))
+        return
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/status") {
+        sendJson(res, 200, buildStatusPayload())
+        return
+      }
+
+      // All mutating POST endpoints require the panel's per-run token
+      if (req.method === "POST") {
+        const sentToken = String(req.headers["x-panel-token"] || "")
+        if (sentToken !== panelToken) {
+          sendJson(res, 403, { error: "无效的面板令牌，请刷新面板后重试" })
+          return
+        }
+        const body = await readJsonBody(req)
+
+        if (url.pathname === "/api/enroll") {
+          const { results, errors } = parseTripletBatch(body.text || "")
+          const mode = body.mode === "manual" ? "manual" : "autofill"
+          const loginNow = Boolean(body.loginNow)
+          const codexAccounts = queryMagpieCodexAccounts()
+          const saved = []
+
+          for (const item of results) {
+            const matched = codexAccounts.find((a) => a.email === item.email)
+            upsertCredential({
+              email: item.email,
+              password: item.password,
+              totpSecret: item.totpSecret,
+              mode,
+              expectedPlan: matched?.plan || "",
+            })
+            clearAccountCooldown(item.email)
+            saved.push(item.email)
+            if (loginNow) enqueueRelogin(item.email, true)
+          }
+
+          if (loginNow && saved.length > 0) {
+            // Drain the queued accounts serially in background worker
+            spawnReloginWorker([])
+          }
+
+          sendJson(res, 200, { ok: true, saved, errors })
+          return
+        }
+
+        if (url.pathname === "/api/relogin") {
+          const email = normalizeEmail(body.email || "")
+          if (!email || !hasCredential(email)) {
+            sendJson(res, 400, { error: "本地加密库中未找到该账号的密码与 2FA" })
+            return
+          }
+          clearAccountCooldown(email)
+          spawnReloginWorker(["--email", email, "--force"])
+          sendJson(res, 200, { ok: true, email })
+          return
+        }
+
+        if (url.pathname === "/api/scan-lapsed") {
+          const codexAccounts = queryMagpieCodexAccounts()
+          const targets = codexAccounts.filter((a) => a.isLapsed && hasCredential(a.email))
+          if (targets.length === 0) {
+            sendJson(res, 200, {
+              ok: true,
+              count: 0,
+              message: "当前没有已保存 2FA 的掉线 Codex 账号",
+            })
+            return
+          }
+          spawnReloginWorker(["--scan-lapsed", "--force"])
+          sendJson(res, 200, {
+            ok: true,
+            count: targets.length,
+            message: `已启动 ${targets.length} 个掉线账号的无痕补登队列：${targets.map((t) => t.email).join(", ")}`,
+          })
+          return
+        }
+
+        if (url.pathname === "/api/clear-cooldown") {
+          const email = normalizeEmail(body.email || "")
+          if (email) clearAccountCooldown(email)
+          sendJson(res, 200, { ok: true })
+          return
+        }
+
+        if (url.pathname === "/api/delete-vault") {
+          const email = normalizeEmail(body.email || "")
+          if (email) {
+            removeCredential(email)
+            clearAccountCooldown(email)
+          }
+          sendJson(res, 200, { ok: true })
+          return
+        }
+
+        if (url.pathname === "/api/config") {
+          const next = saveConfig(body)
+          sendJson(res, 200, { ok: true, config: next })
+          return
+        }
+      }
+
+      sendJson(res, 404, { error: "Not found" })
+    } catch (e) {
+      appendLog("panel-server", `request error: ${e?.message || e}`)
+      sendJson(res, 500, { error: e?.message || String(e) })
+    }
+  })
+
+  await new Promise((resolve) => {
+    server.once("error", (err) => {
+      if (err?.code === "EADDRINUSE") {
+        // Another long-lived Magpie plugin host already owns the panel port.
+        appendLog("panel-server", `port ${port} already held by active host; reusing`)
+      } else {
+        appendLog("panel-server", `failed to listen on 127.0.0.1:${port}: ${err?.message || err}`)
+      }
+      resolve()
+    })
+    server.listen(port, "127.0.0.1", () => {
+      server.unref()
+      runningServer = server
+      appendLog("panel-server", `listening on http://127.0.0.1:${port}`)
+      resolve()
+    })
+  })
+
+  return runningServer
+}
