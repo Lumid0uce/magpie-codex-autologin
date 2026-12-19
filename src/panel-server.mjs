@@ -1,5 +1,6 @@
 import crypto from "node:crypto"
 import http from "node:http"
+import { copyToClipboard } from "./notify.mjs"
 import { queryMagpieCodexAccounts } from "./oauth.mjs"
 import { renderPanelHtml } from "./panel-ui.mjs"
 import { appendLog, DEFAULT_PANEL_PORT } from "./paths.mjs"
@@ -13,8 +14,8 @@ import {
   readState,
   saveConfig,
 } from "./state.mjs"
-import { normalizeEmail, parseTripletBatch } from "./triplet.mjs"
-import { hasCredential, listVaultEntries, removeCredential, upsertCredential } from "./vault.mjs"
+import { generateTotp, normalizeEmail, parseTripletBatch } from "./triplet.mjs"
+import { getCredential, hasCredential, listVaultEntries, removeCredential, upsertCredential } from "./vault.mjs"
 
 let runningServer = null
 const panelToken = crypto.randomBytes(24).toString("hex")
@@ -278,6 +279,38 @@ export async function startPanelServer(options = {}) {
         if (url.pathname === "/api/config") {
           const next = saveConfig(body)
           sendJson(res, 200, { ok: true, config: next })
+          return
+        }
+
+        if (url.pathname === "/api/copy-step") {
+          const email = normalizeEmail(body.email || readActiveLock()?.email || "")
+          const step = String(body.step || "")
+          if (!email) {
+            sendJson(res, 400, { error: "未指定账号" })
+            return
+          }
+          const cred = getCredential(email)
+          if (!cred) {
+            sendJson(res, 404, { error: "本地 DPAPI 凭据库中未找到该账号" })
+            return
+          }
+          if (step === "email") {
+            copyToClipboard(cred.email)
+            sendJson(res, 200, { ok: true, message: `已复制邮箱到剪贴板` })
+            return
+          }
+          if (step === "password") {
+            copyToClipboard(cred.password)
+            sendJson(res, 200, { ok: true, message: `已安全复制密码到剪贴板（未回传至前端页面）` })
+            return
+          }
+          if (step === "totp") {
+            const totp = generateTotp(cred.totpSecret)
+            copyToClipboard(totp.code)
+            sendJson(res, 200, { ok: true, message: `已复制 6 位 2FA 码：${totp.code}（剩余 ${totp.remainingSec}s）` })
+            return
+          }
+          sendJson(res, 400, { error: "未知的复制步骤" })
           return
         }
       }

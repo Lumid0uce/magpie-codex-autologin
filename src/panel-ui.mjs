@@ -389,7 +389,14 @@ export function renderPanelHtml(panelToken, port) {
     <span class="list-meta">DPAPI 加密 · 独立无痕</span>
   </div>
 
-  <div id="busyBanner" class="banner busy" hidden></div>
+  <div id="busyBanner" class="banner busy" hidden>
+    <div id="busyText"></div>
+    <div class="toolbar" style="margin-top:6px">
+      <button type="button" class="btn" id="btnCopyEmail">复制邮箱</button>
+      <button type="button" class="btn" id="btnCopyPass">复制密码</button>
+      <button type="button" class="btn accent-soft" id="btnCopyTotp">复制 6 位 2FA</button>
+    </div>
+  </div>
   <div id="msgBanner" class="banner" hidden></div>
 
   <div class="list-wrap">
@@ -464,6 +471,10 @@ export function renderPanelHtml(panelToken, port) {
   const chkAutoRelogin = $("chkAutoRelogin");
   const chkEnding = $("chkEnding");
   const busyBanner = $("busyBanner");
+  const busyText = $("busyText");
+  const btnCopyEmail = $("btnCopyEmail");
+  const btnCopyPass = $("btnCopyPass");
+  const btnCopyTotp = $("btnCopyTotp");
   const msgBanner = $("msgBanner");
   const accountsEl = $("accounts");
   const filterBtns = Array.from(document.querySelectorAll("#filterSeg button"));
@@ -536,7 +547,7 @@ export function renderPanelHtml(panelToken, port) {
     const active = data.activeLock;
     const queueCount = Number(data.queueCount || 0);
     if (active && active.email) {
-      busyBanner.textContent =
+      busyText.textContent =
         "正在为 " + formatEmail(active.email) + " 拉起无痕窗口登录…" +
         (queueCount > 0 ? "（队列还有 " + queueCount + " 个等待）" : "") +
         " 如出现人机验证、邮箱验证码或工作空间选择，请在无痕窗口中手动完成。";
@@ -822,6 +833,20 @@ export function renderPanelHtml(panelToken, port) {
       if (lastData) renderStatus(lastData);
     };
   }
+  async function copyActiveStep(step) {
+    const email = lastData?.activeLock?.email || "";
+    if (!email) return;
+    try {
+      const res = await apiPost("/api/copy-step", { email, step });
+      showMsg(res.message || "已复制到剪贴板", "ok");
+    } catch (e) {
+      showMsg(e.message || String(e), "err");
+    }
+  }
+  btnCopyEmail.onclick = () => copyActiveStep("email");
+  btnCopyPass.onclick = () => copyActiveStep("password");
+  btnCopyTotp.onclick = () => copyActiveStep("totp");
+
   chkAutoRelogin.onchange = syncConfig;
   chkEnding.onchange = syncConfig;
 

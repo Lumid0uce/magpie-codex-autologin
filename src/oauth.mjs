@@ -87,7 +87,7 @@ const SUCCESS_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf
 h1{font-size:20px;margin:0 0 10px;color:#34d399}p{font-size:14px;color:#cbd5e1;line-height:1.6;margin:0}</style></head>
 <body><div class="card"><h1>授权成功</h1><p>已收到 OpenAI 登录回调，正在导入 Magpie 内置 Codex 账号池，此无痕窗口即将自动关闭。</p></div></body></html>`
 
-export async function startOAuthCallbackServer(expectedState, { timeoutMs = 180_000, signal } = {}) {
+export async function startOAuthCallbackServer(expectedState, { timeoutMs = 180_000, signal, port = OAUTH_CALLBACK_PORT } = {}) {
   let resolveCode
   let rejectCode
   let settled = false
@@ -131,7 +131,7 @@ export async function startOAuthCallbackServer(expectedState, { timeoutMs = 180_
 
   const handler = (req, res) => {
     try {
-      const url = new URL(req.url || "/", `http://localhost:${OAUTH_CALLBACK_PORT}`)
+      const url = new URL(req.url || "/", `http://localhost:${port}`)
       if (url.pathname !== "/auth/callback") {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
         res.end("Not found")
@@ -172,7 +172,7 @@ export async function startOAuthCallbackServer(expectedState, { timeoutMs = 180_
     new Promise((resolve, reject) => {
       const srv = http.createServer(handler)
       srv.once("error", reject)
-      srv.listen(OAUTH_CALLBACK_PORT, host, () => {
+      srv.listen(port, host, () => {
         srv.removeListener("error", reject)
         servers.push(srv)
         resolve(srv)
@@ -184,7 +184,7 @@ export async function startOAuthCallbackServer(expectedState, { timeoutMs = 180_
   } catch (e) {
     cleanup()
     if (e?.code === "EADDRINUSE") {
-      throw new Error("本地回调端口 1455 已被占用（可能已有其他 Codex 登录正在进行），请稍后再试")
+      throw new Error(`本地回调端口 ${port} 已被占用（Magpie 上方可能有一个未取消的「添加/重新登录 ChatGPT 账号」会话，请先取消后再试）`)
     }
     throw new Error(`启动 OAuth 回调服务失败: ${e?.message || e}`)
   }

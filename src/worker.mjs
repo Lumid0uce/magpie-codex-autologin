@@ -61,7 +61,7 @@ async function processOne(email, force) {
   const cred = getCredential(key)
   if (!cred) return
 
-  const effectiveMode = opts.autoFill === false ? "manual" : cred.mode || "autofill"
+  const effectiveMode = opts.autoFill === false ? "manual" : "autofill"
   const expectedPlan = matched?.plan || cred.expectedPlan || ""
 
   recordReloginStart(key)

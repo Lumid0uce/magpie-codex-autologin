@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import net from "node:net"
@@ -315,7 +315,7 @@ async function clickButtonMatching(cdp, regexSource) {
   })()`)
 }
 
-async function runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef }) {
+async function runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef }) {
   let cdp = null
   let emailFilled = false
   let passwordFilled = false
@@ -332,6 +332,7 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
     const client = new CdpClient(target.webSocketDebuggerUrl)
     await client.connect()
     cdp = client
+    if (cdpConnectedRef) cdpConnectedRef.value = true
     return cdp
   }
 
@@ -532,6 +533,104 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
   }
 }
 
+export function countBrowserProcessesByTag(profileTag) {
+  if (process.platform !== "win32" || !profileTag) return -1
+  const safe = String(profileTag).replace(/[^a-zA-Z0-9_-]/g, "")
+  if (!safe) return -1
+  try {
+    const res = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        `$p = @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and $_.CommandLine -like '*${safe}*' }); [Console]::Out.Write($p.Count)`,
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 6000 },
+    )
+    if (res.status !== 0) return -1
+    const n = Number((res.stdout || "").trim())
+    return Number.isFinite(n) ? n : -1
+  } catch {
+    return -1
+  }
+}
+
+export function killBrowserProcessesByTag(profileTag) {
+  if (process.platform !== "win32" || !profileTag) return
+  const safe = String(profileTag).replace(/[^a-zA-Z0-9_-]/g, "")
+  if (!safe) return
+  try {
+    spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        `Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'msedge.exe' -or $_.Name -eq 'chrome.exe') -and $_.CommandLine -like '*${safe}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 8000 },
+    )
+  } catch {}
+}
+
+// On Windows, msedge.exe delegates to a new browser process and exits the initial
+// launcher stub in ~60ms with exit code 0. Never rely on child.once("exit") alone;
+// instead watch CDP targets (autofill) or real browser processes holding profileTag (manual).
+async function watchBrowserClosed({ profileTag, debugPort, mode, stopRef, signal, cdpConnectedRef }) {
+  if (mode === "autofill" && debugPort) {
+    let misses = 0
+    while (!stopRef.done && !signal?.aborted) {
+      await sleep(1200, signal)
+      if (stopRef.done) return
+      if (!cdpConnectedRef.value) continue
+      let alive = false
+      try {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`, { signal: AbortSignal.timeout(1500) })
+        if (res.ok) {
+          const list = await res.json()
+          alive = Array.isArray(list) && list.some(
+            (t) => t.type === "page" && !/^(devtools|chrome-extension|edge):/i.test(String(t.url || "")),
+          )
+        }
+      } catch {
+        alive = false
+      }
+      if (alive) {
+        misses = 0
+      } else {
+        misses++
+        if (misses >= 3 && !stopRef.done) {
+          throw new Error("无痕浏览器窗口已关闭，登录已中止")
+        }
+      }
+    }
+    return
+  }
+
+  // Manual mode: wait for real browser process holding profileTag, then watch for close.
+  let everSeen = false
+  let zeroCount = 0
+  await sleep(2500, signal)
+  while (!stopRef.done && !signal?.aborted) {
+    const cnt = countBrowserProcessesByTag(profileTag)
+    if (cnt > 0) {
+      everSeen = true
+      zeroCount = 0
+    } else if (cnt === 0 && everSeen) {
+      zeroCount++
+      if (zeroCount >= 2 && !stopRef.done) {
+        throw new Error("无痕浏览器窗口已关闭，登录已中止")
+      }
+    }
+    await sleep(2500, signal)
+  }
+}
+
 export async function performCodexIncognitoLogin({
   email,
   password,
@@ -549,7 +648,8 @@ export async function performCodexIncognitoLogin({
 
   const pkce = createPkceState()
   const callbackServer = await startOAuthCallbackServer(pkce.state, { timeoutMs, signal })
-  const tempProfileDir = path.join(os.tmpdir(), `magpie-codex-incognito-${crypto.randomBytes(6).toString("hex")}`)
+  const profileTag = `magpie-codex-incognito-${crypto.randomBytes(6).toString("hex")}`
+  const tempProfileDir = path.join(os.tmpdir(), profileTag)
   fs.mkdirSync(tempProfileDir, { recursive: true })
 
   let debugPort = 0
@@ -594,15 +694,7 @@ export async function performCodexIncognitoLogin({
   }
 
   const stopRef = { done: false }
-  const browserClosedPromise = new Promise((_, reject) => {
-    child.once("exit", () => {
-      setTimeout(() => {
-        if (!stopRef.done) {
-          reject(new Error("无痕浏览器窗口已关闭，登录已中止"))
-        }
-      }, 1200)
-    })
-  })
+  const cdpConnectedRef = { value: false }
 
   if (typeof onStarted === "function") {
     try {
@@ -612,14 +704,16 @@ export async function performCodexIncognitoLogin({
 
   const autofillPromise =
     mode === "autofill"
-      ? runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef })
+      ? runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef })
       : Promise.resolve()
+
+  const closedWatchPromise = watchBrowserClosed({ profileTag, debugPort, mode, stopRef, signal, cdpConnectedRef })
 
   try {
     const code = await Promise.race([
       callbackServer.waitForCode(),
-      browserClosedPromise,
-      autofillPromise.then(() => new Promise(() => {})), // only reject early if autofill throws a fatal credential error
+      closedWatchPromise.then(() => new Promise(() => {})),
+      autofillPromise.then(() => new Promise(() => {})), // only reject early on fatal credential error
     ])
     stopRef.done = true
 
@@ -648,8 +742,10 @@ export async function performCodexIncognitoLogin({
       } catch {}
     }
     try { child.kill() } catch {}
+    await new Promise((r) => setTimeout(r, 400))
+    killBrowserProcessesByTag(profileTag)
     // Wait briefly so Windows releases handles inside tempProfileDir before deleting
-    await new Promise((r) => setTimeout(r, 800))
+    await new Promise((r) => setTimeout(r, 600))
     try {
       fs.rmSync(tempProfileDir, { recursive: true, force: true })
     } catch {}

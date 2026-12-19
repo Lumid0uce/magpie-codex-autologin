@@ -37,6 +37,7 @@ const {
 } = await import("../src/state.mjs")
 const { createPkceState, startOAuthCallbackServer } = await import("../src/oauth.mjs")
 const { resolveBrowser } = await import("../src/paths.mjs")
+const { countBrowserProcessesByTag, killBrowserProcessesByTag } = await import("../src/browser-login.mjs")
 const { CodexAutoLoginService } = await import("../server.mjs")
 const hooksMod = await import("../hooks.mjs")
 
@@ -97,14 +98,15 @@ try {
   lock1.release()
   console.log("[PASS] State circuit-breaker, queue & atomic lock verified")
 
-  // 5. OAuth PKCE & localhost:1455 callback server
+  // 5. OAuth PKCE & callback server (ephemeral port in test so live port 1455 isn't disturbed)
   const pkce = createPkceState()
-  const srv = await startOAuthCallbackServer(pkce.state, { timeoutMs: 5000 })
+  const cbPort = await getFreePort()
+  const srv = await startOAuthCallbackServer(pkce.state, { timeoutMs: 5000, port: cbPort })
   const waitP = srv.waitForCode()
-  const cbRes = await fetch(`http://localhost:1455/auth/callback?code=test_code_123&state=${encodeURIComponent(pkce.state)}`)
+  const cbRes = await fetch(`http://localhost:${cbPort}/auth/callback?code=test_code_123&state=${encodeURIComponent(pkce.state)}`)
   assert.equal(cbRes.status, 200)
   assert.equal(await waitP, "test_code_123")
-  console.log("[PASS] OAuth PKCE & localhost:1455 callback server verified")
+  console.log("[PASS] OAuth PKCE & callback server verified")
 
   // 6. Local panel service (HTML, CORS Origin:null, CSRF token guard, /api/enroll save-only, /api/config)
   const svcRet = await CodexAutoLoginService({}, { port: testPanelPort })
@@ -224,6 +226,39 @@ try {
     pageServer.close()
     await new Promise((r) => setTimeout(r, 700))
     try { fs.rmSync(tempProf, { recursive: true, force: true }) } catch {}
+  }
+
+  // 8. Regression test: Windows Edge stub exits in ~65ms while real isolated browser stays alive
+  const manualTag = `magpie-manual-probe-${crypto.randomBytes(4).toString("hex")}`
+  const manualProf = path.join(os.tmpdir(), manualTag)
+  fs.mkdirSync(manualProf, { recursive: true })
+  const mChild = spawn(
+    browser.path,
+    [
+      browser.incognitoFlag,
+      `--user-data-dir=${manualProf}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--window-position=-32000,-32000",
+      "--window-size=400,300",
+      "about:blank",
+    ],
+    { stdio: "ignore" },
+  )
+  try {
+    await new Promise((r) => setTimeout(r, 1500))
+    const aliveCnt = countBrowserProcessesByTag(manualTag)
+    assert.ok(aliveCnt > 0, `real browser processes for ${manualTag} must stay alive even if stub exited`)
+    killBrowserProcessesByTag(manualTag)
+    await new Promise((r) => setTimeout(r, 800))
+    const afterCnt = countBrowserProcessesByTag(manualTag)
+    assert.equal(afterCnt, 0, "killBrowserProcessesByTag must cleanly close isolated browser tree")
+    console.log(`[PASS] Edge/Chrome stub-delegation tracking & surgical cleanup verified (alive=${aliveCnt} -> after=${afterCnt})`)
+  } finally {
+    try { mChild.kill() } catch {}
+    killBrowserProcessesByTag(manualTag)
+    await new Promise((r) => setTimeout(r, 500))
+    try { fs.rmSync(manualProf, { recursive: true, force: true }) } catch {}
   }
 
   console.log("ALL SELF-TESTS PASSED")
