@@ -132,6 +132,55 @@ export function parseTripletBatch(text) {
   return { results, errors }
 }
 
+export function formatTripletLine({ email, password, totpSecret }) {
+  return `${String(email || "").trim()}----${String(password || "")}----${cleanTotpSecret(totpSecret)}`
+}
+
+export function parseImportText(rawText) {
+  const cleaned = String(rawText ?? "").replace(/^\uFEFF/, "").trim()
+  if (!cleaned) return { results: [], errors: [] }
+
+  // Also accept JSON exports: [{ email, password, totpSecret }] or { accounts: [...] } or ["a----b----c"]
+  if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(cleaned)
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.accounts)
+          ? parsed.accounts
+          : Array.isArray(parsed?.entries)
+            ? parsed.entries
+            : null
+      if (list) {
+        const results = []
+        const errors = []
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]
+          try {
+            if (typeof item === "string") {
+              results.push(parseTripletLine(item))
+            } else if (item && typeof item === "object") {
+              const email = item.email ?? item.account ?? item.username ?? ""
+              const password = item.password ?? item.pass ?? ""
+              const totp = item.totpSecret ?? item.totp ?? item.secret ?? item["2fa"] ?? ""
+              results.push(parseTripletLine(`${email}----${password}----${totp}`))
+            } else {
+              throw new Error("无效的 JSON 条目")
+            }
+          } catch (e) {
+            errors.push({ line: i + 1, error: e?.message || String(e) })
+          }
+        }
+        return { results, errors }
+      }
+    } catch {
+      // Fall through to line-by-line parser
+    }
+  }
+
+  return parseTripletBatch(cleaned)
+}
+
 export function validateTripletInput(value) {
   try {
     parseTripletLine(value)

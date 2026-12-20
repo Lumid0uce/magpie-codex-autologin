@@ -65,6 +65,11 @@ export function renderPanelHtml(panelToken, port) {
     border-color: var(--accent);
     background: color-mix(in srgb, var(--fg) 4.5%, transparent);
   }
+  textarea.dragover {
+    border-color: var(--accent);
+    border-style: dashed;
+    background: var(--accent-soft);
+  }
   textarea::placeholder { color: var(--faint); }
 
   /* Action toolbar */
@@ -364,7 +369,8 @@ export function renderPanelHtml(panelToken, port) {
 </head>
 <body>
 <div class="stack" id="root">
-  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA 密钥（支持多行，每行一个）&#10;例如：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
+  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA 密钥（支持多行，或直接拖入 .txt / .json 文件）&#10;例如：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
+  <input type="file" id="fileImport" accept=".txt,.csv,.json,text/plain" hidden>
 
   <div class="toolbar">
     <div class="seg" role="radiogroup" aria-label="无痕登录模式">
@@ -397,6 +403,14 @@ export function renderPanelHtml(panelToken, port) {
       <button type="button" class="btn accent-soft" id="btnCopyTotp">复制 6 位 2FA</button>
     </div>
   </div>
+  <div id="exportBanner" class="banner" hidden>
+    <div id="exportText"></div>
+    <div class="toolbar" style="margin-top:6px">
+      <button type="button" class="btn primary" id="btnExportFile">导出为 .txt 文件</button>
+      <button type="button" class="btn" id="btnExportCopy">复制全部三元组</button>
+      <button type="button" class="link muted" id="btnExportCancel">取消</button>
+    </div>
+  </div>
   <div id="msgBanner" class="banner" hidden></div>
 
   <div class="list-wrap">
@@ -407,6 +421,8 @@ export function renderPanelHtml(panelToken, port) {
         <button type="button" data-filter="vault">已托管</button>
       </div>
       <span class="grow"></span>
+      <button type="button" class="link muted" id="btnImportFile" title="从 .txt / .json 文件载入 账号----密码----2FA">导入文件</button>
+      <button type="button" class="link muted" id="btnExport" title="导出已托管的 账号----密码----2FA（用于备份或发给朋友独立登录，互不顶号）">导出</button>
       <button type="button" class="link muted" id="btnMask" title="隐藏邮箱前缀，方便截图或录屏">打码</button>
       <button type="button" class="link muted" id="btnRefresh">刷新</button>
     </div>
@@ -468,6 +484,14 @@ export function renderPanelHtml(panelToken, port) {
   const btnFixAll = $("btnFixAll");
   const btnRefresh = $("btnRefresh");
   const btnMask = $("btnMask");
+  const btnImportFile = $("btnImportFile");
+  const fileImport = $("fileImport");
+  const btnExport = $("btnExport");
+  const exportBanner = $("exportBanner");
+  const exportText = $("exportText");
+  const btnExportFile = $("btnExportFile");
+  const btnExportCopy = $("btnExportCopy");
+  const btnExportCancel = $("btnExportCancel");
   const chkAutoRelogin = $("chkAutoRelogin");
   const chkEnding = $("chkEnding");
   const busyBanner = $("busyBanner");
@@ -482,6 +506,7 @@ export function renderPanelHtml(panelToken, port) {
   let currentMode = "autofill";
   let currentFilter = "all";
   let maskEmails = false;
+  let showExportBar = false;
   let lastData = null;
   let pollTimer = null;
   let confirmDeleteEmail = "";
@@ -502,15 +527,46 @@ export function renderPanelHtml(panelToken, port) {
     return parts.length > 1 ? masked + " · " + parts.slice(1).join(" · ") : masked;
   }
 
-  function showMsg(text, kind) {
+  function showMsg(text, kind, action) {
     if (!text) {
       msgBanner.hidden = true;
+      msgBanner.replaceChildren();
       sendHeight();
       return;
     }
     msgBanner.className = "banner" + (kind ? " " + kind : "");
-    msgBanner.textContent = text;
+    msgBanner.replaceChildren();
+    const span = document.createElement("span");
+    span.textContent = text;
+    msgBanner.append(span);
+    if (action && action.label && typeof action.onClick === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "link accent";
+      btn.style.marginLeft = "6px";
+      btn.textContent = action.label;
+      btn.onclick = action.onClick;
+      msgBanner.append(btn);
+    }
     msgBanner.hidden = false;
+    sendHeight();
+  }
+
+  function updateExportBar() {
+    const rows = Array.isArray(lastData?.accounts) ? lastData.accounts : [];
+    const vaultCount = rows.filter((r) => r.hasVault).length;
+    btnExport.disabled = vaultCount === 0;
+    btnExport.classList.toggle("on", showExportBar && vaultCount > 0);
+    if (!showExportBar || vaultCount === 0) {
+      showExportBar = false;
+      exportBanner.hidden = true;
+      sendHeight();
+      return;
+    }
+    exportText.textContent =
+      "将从本机 DPAPI 解密并导出全部 " + vaultCount + " 个已托管账号（明文 账号----密码----2FA）。" +
+      "发给朋友或迁移电脑时，请对方导入后各自无痕登录，拿独立登录态就不会互相顶号。";
+    exportBanner.hidden = false;
     sendHeight();
   }
 
@@ -576,6 +632,7 @@ export function renderPanelHtml(panelToken, port) {
     btnFixAll.textContent = lapsedVaultCount > 0 ? ("一键补登掉线号 (" + lapsedVaultCount + ")") : "一键补登掉线号";
     btnFixAll.disabled = lapsedVaultCount === 0;
     btnFixAll.className = lapsedVaultCount > 0 ? "btn accent-soft" : "btn";
+    updateExportBar();
 
     const visible = rows.filter((r) => {
       if (currentFilter === "lapsed") return r.isLapsed;
@@ -829,6 +886,102 @@ export function renderPanelHtml(panelToken, port) {
     btnMask.classList.toggle("on", maskEmails);
     if (lastData) renderStatus(lastData);
   };
+
+  async function loadImportedFile(file) {
+    if (!file) return;
+    try {
+      const raw = (await file.text()).replace(/^\uFEFF/, "").trim();
+      if (!raw) {
+        showMsg("文件内容为空：" + file.name, "err");
+        return;
+      }
+      tripletsEl.value = raw;
+      tripletsEl.focus();
+      let approx = 0;
+      if (raw.startsWith("{") || raw.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(raw);
+          const list = Array.isArray(parsed) ? parsed : (parsed?.accounts || parsed?.entries || []);
+          approx = Array.isArray(list) ? list.length : 0;
+        } catch {}
+      }
+      if (!approx) {
+        approx = raw.split(/\r?\n/).filter((l) => {
+          const t = l.trim();
+          return t && !t.startsWith("#") && !t.startsWith("//");
+        }).length;
+      }
+      showMsg(
+        "已从 " + file.name + " 载入" + (approx > 0 ? ("约 " + approx + " 条记录") : "文本") +
+          "，点击「无痕登录并导入」即可依次独立登录，或点「仅保存凭据」。",
+        "ok",
+      );
+    } catch (e) {
+      showMsg("读取文件失败：" + (e.message || e), "err");
+    }
+  }
+
+  btnImportFile.onclick = () => {
+    fileImport.value = "";
+    fileImport.click();
+  };
+  fileImport.onchange = () => {
+    const file = fileImport.files && fileImport.files[0];
+    if (file) loadImportedFile(file);
+    fileImport.value = "";
+  };
+  tripletsEl.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    tripletsEl.classList.add("dragover");
+  });
+  tripletsEl.addEventListener("dragleave", () => {
+    tripletsEl.classList.remove("dragover");
+  });
+  tripletsEl.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    tripletsEl.classList.remove("dragover");
+    const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file) loadImportedFile(file);
+  });
+
+  btnExport.onclick = () => {
+    showExportBar = !showExportBar;
+    updateExportBar();
+  };
+  btnExportCancel.onclick = () => {
+    showExportBar = false;
+    updateExportBar();
+  };
+  async function runExport(action) {
+    btnExportFile.disabled = true;
+    btnExportCopy.disabled = true;
+    try {
+      const res = await apiPost("/api/export", { action });
+      showExportBar = false;
+      updateExportBar();
+      if (action === "file") {
+        showMsg(res.message || "导出成功", "ok", {
+          label: "打开所在文件夹",
+          onClick: async () => {
+            try {
+              await apiPost("/api/reveal-file", {});
+            } catch (e) {
+              showMsg("打开文件夹失败：" + (e.message || e), "err");
+            }
+          },
+        });
+      } else {
+        showMsg(res.message || "已复制到剪贴板", "ok");
+      }
+    } catch (e) {
+      showMsg(e.message || String(e), "err");
+    } finally {
+      btnExportFile.disabled = false;
+      btnExportCopy.disabled = false;
+    }
+  }
+  btnExportFile.onclick = () => runExport("file");
+  btnExportCopy.onclick = () => runExport("clipboard");
   for (const b of filterBtns) {
     b.onclick = () => {
       currentFilter = b.dataset.filter;

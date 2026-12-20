@@ -24,8 +24,11 @@ const getFreePort = () =>
 const testPanelPort = await getFreePort()
 process.env.MAGPIE_CODEX_PANEL_PORT = String(testPanelPort)
 
-const { parseTripletLine, parseTripletBatch, generateTotp, normalizeEmail } = await import("../src/triplet.mjs")
-const { upsertCredential, getCredential, listVaultEntries, removeCredential } = await import("../src/vault.mjs")
+const testExportDir = path.join(testCfgDir, "exports")
+process.env.MAGPIE_CODEX_EXPORT_DIR = testExportDir
+
+const { parseTripletLine, parseTripletBatch, parseImportText, generateTotp, normalizeEmail } = await import("../src/triplet.mjs")
+const { upsertCredential, getCredential, listVaultEntries, exportAllCredentials, removeCredential } = await import("../src/vault.mjs")
 const {
   acquireReloginLock,
   canAutoRelogin,
@@ -148,7 +151,41 @@ try {
   assert.equal(stRes.status, 200)
   const stData = await stRes.json()
   assert.ok(stData.accounts.some((a) => a.email === "panel-user@example.com" && a.hasVault === true))
-  console.log("[PASS] Embedded provider panel service (CORS, CSRF token, /api/enroll, /api/status) verified")
+
+  // 6b. Export & Import roundtrip (file export + CSRF guard + no plaintext leak in HTTP JSON + JSON/TXT import)
+  const noTokExport = await fetch(`http://127.0.0.1:${testPanelPort}/api/export`, {
+    method: "POST",
+    headers: { Origin: "null", "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "file" }),
+  })
+  assert.equal(noTokExport.status, 403)
+
+  const expRes = await fetch(`http://127.0.0.1:${testPanelPort}/api/export`, {
+    method: "POST",
+    headers: { Origin: "null", "Content-Type": "application/json", "X-Panel-Token": token },
+    body: JSON.stringify({ action: "file" }),
+  })
+  assert.equal(expRes.status, 200)
+  const expTextRaw = await expRes.text()
+  assert.ok(!expTextRaw.includes("MyPass123"), "HTTP export response must not leak plaintext password")
+  assert.ok(!expTextRaw.includes("JBSWY3DPEHPK3PXP"), "HTTP export response must not leak plaintext 2FA secret")
+  const expData = JSON.parse(expTextRaw)
+  assert.equal(expData.count, 1)
+  assert.ok(expData.filePath && fs.existsSync(expData.filePath))
+  const exportedFileBody = fs.readFileSync(expData.filePath, "utf8")
+  const reParsedTxt = parseImportText("\uFEFF" + exportedFileBody)
+  assert.equal(reParsedTxt.errors.length, 0)
+  assert.equal(reParsedTxt.results.length, 1)
+  assert.equal(reParsedTxt.results[0].email, "panel-user@example.com")
+  assert.equal(reParsedTxt.results[0].password, "MyPass123")
+  assert.equal(reParsedTxt.results[0].totpSecret, "JBSWY3DPEHPK3PXP")
+
+  const reParsedJson = parseImportText(JSON.stringify({ accounts: exportAllCredentials() }))
+  assert.equal(reParsedJson.errors.length, 0)
+  assert.equal(reParsedJson.results.length, 1)
+  assert.equal(reParsedJson.results[0].password, "MyPass123")
+
+  console.log("[PASS] Embedded provider panel service (CORS, CSRF token, /api/enroll, /api/status, /api/export & import roundtrip) verified")
 
   // 7. Isolated Incognito Edge/Chrome + Direct CDP smoke test
   const browser = resolveBrowser()

@@ -1,5 +1,9 @@
+import { spawn } from "node:child_process"
 import crypto from "node:crypto"
+import fs from "node:fs"
 import http from "node:http"
+import os from "node:os"
+import path from "node:path"
 import { copyToClipboard } from "./notify.mjs"
 import { queryMagpieCodexAccountsAsync } from "./oauth.mjs"
 import { renderPanelHtml } from "./panel-ui.mjs"
@@ -14,11 +18,34 @@ import {
   readState,
   saveConfig,
 } from "./state.mjs"
-import { generateTotp, normalizeEmail, parseTripletBatch } from "./triplet.mjs"
-import { getCredential, hasCredential, listVaultEntries, removeCredential, upsertCredential } from "./vault.mjs"
+import { formatTripletLine, generateTotp, normalizeEmail, parseImportText } from "./triplet.mjs"
+import {
+  exportAllCredentials,
+  getCredential,
+  hasCredential,
+  listVaultEntries,
+  removeCredential,
+  upsertCredential,
+} from "./vault.mjs"
 
 let runningServer = null
+let lastExportedFilePath = ""
 const panelToken = crypto.randomBytes(24).toString("hex")
+
+function resolveExportDir() {
+  if (process.env.MAGPIE_CODEX_EXPORT_DIR) {
+    fs.mkdirSync(process.env.MAGPIE_CODEX_EXPORT_DIR, { recursive: true })
+    return process.env.MAGPIE_CODEX_EXPORT_DIR
+  }
+  const downloads = path.join(os.homedir(), "Downloads")
+  if (fs.existsSync(downloads)) return downloads
+  return os.homedir()
+}
+
+function formatExportStamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+}
 
 // Non-blocking single-flight cache for `magpie accounts codex --json` so the shared
 // Bun plugin host event loop is NEVER blocked by slow upstream quota probes.
@@ -239,7 +266,7 @@ export async function startPanelServer(options = {}) {
         const body = await readJsonBody(req)
 
         if (url.pathname === "/api/enroll") {
-          const { results, errors } = parseTripletBatch(body.text || "")
+          const { results, errors } = parseImportText(body.text || "")
           const mode = body.mode === "manual" ? "manual" : "autofill"
           const loginNow = Boolean(body.loginNow)
           const { accounts: codexAccounts } = await getCodexAccountsFast({ maxWaitMs: 1200 })
@@ -352,6 +379,67 @@ export async function startPanelServer(options = {}) {
             return
           }
           sendJson(res, 400, { error: "未知的复制步骤" })
+          return
+        }
+
+        if (url.pathname === "/api/export") {
+          const action = body.action === "file" ? "file" : "clipboard"
+          const filterEmails = Array.isArray(body.emails) && body.emails.length > 0 ? body.emails : null
+          const creds = exportAllCredentials(filterEmails)
+          if (creds.length === 0) {
+            sendJson(res, 400, { error: "本地加密库中暂无可导出的账号凭据" })
+            return
+          }
+          const lines = creds.map((c) => formatTripletLine(c))
+          if (action === "clipboard") {
+            copyToClipboard(lines.join("\n"))
+            appendLog("vault", `exported ${creds.length} account(s) to clipboard`)
+            sendJson(res, 200, {
+              ok: true,
+              action: "clipboard",
+              count: creds.length,
+              message: `已复制 ${creds.length} 个账号的「账号----密码----2FA」到剪贴板（发给朋友或粘到另一台电脑导入后各自独立登录，互不顶号）。`,
+            })
+            return
+          }
+
+          const dir = resolveExportDir()
+          const fileName = `magpie-codex-2fa-${formatExportStamp()}.txt`
+          const filePath = path.join(dir, fileName)
+          const header = [
+            `# Magpie ChatGPT 2FA Auto-Login Export (${new Date().toISOString()})`,
+            "# Format: email----password----2fa_secret (one per line)",
+            "# Tip: Import on each computer and sign in independently so OpenAI refresh tokens never conflict.",
+            "",
+          ].join("\r\n")
+          fs.writeFileSync(filePath, header + lines.join("\r\n") + "\r\n", { encoding: "utf8", mode: 0o600 })
+          lastExportedFilePath = filePath
+          appendLog("vault", `exported ${creds.length} account(s) to ${filePath}`)
+          sendJson(res, 200, {
+            ok: true,
+            action: "file",
+            count: creds.length,
+            fileName,
+            filePath,
+            message: `已导出 ${creds.length} 个账号到：${filePath}（明文文件请注意保管，发给朋友导入后各自独立登录互不顶号）。`,
+          })
+          return
+        }
+
+        if (url.pathname === "/api/reveal-file") {
+          if (!lastExportedFilePath || !fs.existsSync(lastExportedFilePath)) {
+            sendJson(res, 404, { error: "未找到最近导出的文件" })
+            return
+          }
+          if (process.platform === "win32") {
+            const child = spawn("explorer.exe", ["/select,", lastExportedFilePath], {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: false,
+            })
+            child.unref()
+          }
+          sendJson(res, 200, { ok: true, filePath: lastExportedFilePath })
           return
         }
       }

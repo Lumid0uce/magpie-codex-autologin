@@ -142,6 +142,31 @@ export function listVaultEntries() {
   }))
 }
 
+export function exportAllCredentials(filterEmails = null) {
+  const vault = readVaultFile()
+  const allowSet =
+    Array.isArray(filterEmails) && filterEmails.length > 0
+      ? new Set(filterEmails.map((e) => normalizeEmail(e)).filter(Boolean))
+      : null
+  const entries = Object.values(vault.entries)
+    .filter((e) => e?.blob && (!allowSet || allowSet.has(normalizeEmail(e.email))))
+    .sort((a, b) => String(a.email || "").localeCompare(String(b.email || "")))
+
+  const out = []
+  for (const entry of entries) {
+    const json = dpapiDecryptText(entry.blob)
+    const secret = JSON.parse(json)
+    out.push({
+      email: normalizeEmail(entry.email),
+      password: secret.password,
+      totpSecret: secret.totpSecret,
+      mode: entry.mode || "autofill",
+      expectedPlan: entry.expectedPlan || "",
+    })
+  }
+  return out
+}
+
 export function removeCredential(email) {
   const key = normalizeEmail(email)
   const vault = readVaultFile()
