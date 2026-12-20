@@ -229,10 +229,21 @@ const INSPECT_PAGE_EXPR = `(() => {
   const hasAuthenticatorChoice = /authenticator app|use authenticator|身份验证器/.test(lowText) &&
     emailInputs.length === 0 && passwordInputs.length === 0 && otpInputs.length === 0;
 
+  // Check if page stylesheets loaded (broken CDN/proxy load shows bare unstyled HTML where React never hydrates)
+  let stylesheetCount = 0;
+  try {
+    for (const s of Array.from(document.styleSheets || [])) {
+      if (s.href || (s.cssRules && s.cssRules.length > 0)) stylesheetCount++;
+    }
+  } catch {
+    stylesheetCount = (document.styleSheets || []).length;
+  }
+
   return {
     url,
     title,
     readyState: document.readyState,
+    stylesheetCount,
     humanChallenge,
     emailOtpRequired,
     credentialError,
@@ -318,9 +329,12 @@ async function clickButtonMatching(cdp, regexSource) {
 async function runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef }) {
   let cdp = null
   let emailFilled = false
+  let emailFilledAt = 0
+  let emailResubmitted = false
   let passwordFilled = false
   let lastTotpCounter = -1
   let consentClicked = false
+  let reloadCount = 0
   let notifiedChallenge = false
   let notifiedEmailOtp = false
   let notifiedWorkspace = false
@@ -389,8 +403,28 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
           continue
         }
 
+        // Wait until document finishes loading so React JS bundles hydrate before clicking
+        if (state.readyState !== "complete") {
+          await sleep(600, signal)
+          continue
+        }
+
+        // Detect broken CDN load (bare unstyled HTML where CSS/JS from cdn.oaistatic.com dropped over proxy)
+        if (state.stylesheetCount === 0 && (state.emailCount > 0 || state.passwordCount > 0) && reloadCount < 2) {
+          reloadCount++
+          emailFilled = false
+          emailFilledAt = 0
+          emailResubmitted = false
+          passwordFilled = false
+          appendLog("browser", `${email}: detected unstyled/broken CDN load (stylesheets=0), reloading page (${reloadCount}/2)`)
+          await client.send("Page.reload", { ignoreCache: true }).catch(() => {})
+          await sleep(2200, signal)
+          continue
+        }
+
         // Step 1: Email input
         if (state.emailCount > 0 && !emailFilled) {
+          await sleep(350, signal) // small hydration margin after readyState=complete
           appendLog("browser", `${email}: filling email step`)
           const ok = await focusAndInsertText(
             client,
@@ -403,12 +437,22 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
           )
           if (ok) {
             emailFilled = true
-            await sleep(250, signal)
+            emailFilledAt = Date.now()
+            await sleep(300, signal)
             if (state.passwordCount === 0) {
               await clickPrimarySubmit(client)
             }
           }
-          await sleep(800, signal)
+          await sleep(900, signal)
+          continue
+        }
+
+        // If still stuck on the email page 5s after filling (e.g. button clicked before React hydrated), click submit once more
+        if (state.emailCount > 0 && state.passwordCount === 0 && emailFilled && !emailResubmitted && Date.now() - emailFilledAt > 5000) {
+          emailResubmitted = true
+          appendLog("browser", `${email}: email step still visible after 5s, re-clicking continue`)
+          await clickPrimarySubmit(client)
+          await sleep(900, signal)
           continue
         }
 
