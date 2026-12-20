@@ -890,7 +890,7 @@ export function renderPanelHtml(panelToken, port) {
   async function loadImportedFile(file) {
     if (!file) return;
     try {
-      const raw = (await file.text()).replace(/^\uFEFF/, "").trim();
+      const raw = (await file.text()).replace(/^\\uFEFF/, "").trim();
       if (!raw) {
         showMsg("文件内容为空：" + file.name, "err");
         return;
@@ -906,7 +906,7 @@ export function renderPanelHtml(panelToken, port) {
         } catch {}
       }
       if (!approx) {
-        approx = raw.split(/\r?\n/).filter((l) => {
+        approx = raw.split(/\\r?\\n/).filter((l) => {
           const t = l.trim();
           return t && !t.startsWith("#") && !t.startsWith("//");
         }).length;

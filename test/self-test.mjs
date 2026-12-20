@@ -119,6 +119,10 @@ try {
   const htmlRes = await fetch(`http://127.0.0.1:${testPanelPort}/panel`)
   assert.equal(htmlRes.status, 200)
   const html = await htmlRes.text()
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch?.[1], "panel HTML must contain inline script")
+  // Compile inline panel JS to catch template-literal escaping or syntax errors immediately
+  new Function(scriptMatch[1])
   const tokenMatch = html.match(/const TOKEN = "([0-9a-f]+)"/)
   assert.ok(tokenMatch?.[1], "panel HTML must contain per-run token")
   const token = tokenMatch[1]
