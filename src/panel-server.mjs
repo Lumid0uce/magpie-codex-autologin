@@ -1,7 +1,7 @@
 import crypto from "node:crypto"
 import http from "node:http"
 import { copyToClipboard } from "./notify.mjs"
-import { queryMagpieCodexAccounts } from "./oauth.mjs"
+import { queryMagpieCodexAccountsAsync } from "./oauth.mjs"
 import { renderPanelHtml } from "./panel-ui.mjs"
 import { appendLog, DEFAULT_PANEL_PORT } from "./paths.mjs"
 import { spawnReloginWorker } from "./spawn-worker.mjs"
@@ -19,6 +19,45 @@ import { getCredential, hasCredential, listVaultEntries, removeCredential, upser
 
 let runningServer = null
 const panelToken = crypto.randomBytes(24).toString("hex")
+
+// Non-blocking single-flight cache for `magpie accounts codex --json` so the shared
+// Bun plugin host event loop is NEVER blocked by slow upstream quota probes.
+const CODEX_CACHE_TTL_MS = 15_000
+let codexCache = { accounts: null, at: 0 }
+let codexInflight = null
+
+function triggerCodexRefresh() {
+  if (codexInflight) return codexInflight
+  codexInflight = queryMagpieCodexAccountsAsync(20_000)
+    .then((arr) => {
+      if (Array.isArray(arr)) {
+        codexCache = { accounts: arr, at: Date.now() }
+      }
+      return codexCache.accounts || []
+    })
+    .finally(() => {
+      codexInflight = null
+    })
+  return codexInflight
+}
+
+async function getCodexAccountsFast({ forceRefresh = false, maxWaitMs = 2500 } = {}) {
+  const fresh = codexCache.accounts !== null && Date.now() - codexCache.at < CODEX_CACHE_TTL_MS
+  if (!forceRefresh && fresh) {
+    return { accounts: codexCache.accounts, refreshing: false }
+  }
+  const p = triggerCodexRefresh()
+  if (codexCache.accounts !== null && !forceRefresh) {
+    // Stale-while-revalidate: answer immediately with cached accounts while refreshing asynchronously
+    return { accounts: codexCache.accounts, refreshing: true }
+  }
+  // Cold start or explicit refresh: wait briefly (non-blocking) without ever hanging the UI
+  const raced = await Promise.race([
+    p.then((accounts) => ({ accounts, refreshing: false })),
+    new Promise((r) => setTimeout(() => r({ accounts: codexCache.accounts || [], refreshing: true }), maxWaitMs)),
+  ])
+  return raced
+}
 
 function resolvePort(options) {
   const optPort = Number(options?.port || process.env.MAGPIE_CODEX_PANEL_PORT || DEFAULT_PANEL_PORT)
@@ -84,8 +123,8 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj))
 }
 
-function buildStatusPayload() {
-  const codexAccounts = queryMagpieCodexAccounts()
+async function buildStatusPayload({ forceRefresh = false } = {}) {
+  const { accounts: codexAccounts, refreshing } = await getCodexAccountsFast({ forceRefresh })
   const vaultEntries = listVaultEntries()
   const state = readState()
   const activeLock = readActiveLock()
@@ -153,6 +192,7 @@ function buildStatusPayload() {
     config,
     activeLock,
     queueCount: state.queue.length,
+    refreshing,
     accounts,
   }
 }
@@ -184,7 +224,8 @@ export async function startPanelServer(options = {}) {
       }
 
       if (req.method === "GET" && url.pathname === "/api/status") {
-        sendJson(res, 200, buildStatusPayload())
+        const forceRefresh = url.searchParams.get("refresh") === "1"
+        sendJson(res, 200, await buildStatusPayload({ forceRefresh }))
         return
       }
 
@@ -201,7 +242,7 @@ export async function startPanelServer(options = {}) {
           const { results, errors } = parseTripletBatch(body.text || "")
           const mode = body.mode === "manual" ? "manual" : "autofill"
           const loginNow = Boolean(body.loginNow)
-          const codexAccounts = queryMagpieCodexAccounts()
+          const { accounts: codexAccounts } = await getCodexAccountsFast({ maxWaitMs: 1200 })
           const saved = []
 
           for (const item of results) {
@@ -240,7 +281,7 @@ export async function startPanelServer(options = {}) {
         }
 
         if (url.pathname === "/api/scan-lapsed") {
-          const codexAccounts = queryMagpieCodexAccounts()
+          const { accounts: codexAccounts } = await getCodexAccountsFast({ forceRefresh: true, maxWaitMs: 4000 })
           const targets = codexAccounts.filter((a) => a.isLapsed && hasCredential(a.email))
           if (targets.length === 0) {
             sendJson(res, 200, {
@@ -336,6 +377,8 @@ export async function startPanelServer(options = {}) {
       server.unref()
       runningServer = server
       appendLog("panel-server", `listening on http://127.0.0.1:${port}`)
+      // Warm Codex account cache asynchronously right after startup
+      triggerCodexRefresh().catch(() => {})
       resolve()
     })
   })

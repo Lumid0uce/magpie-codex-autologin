@@ -556,7 +556,8 @@ export function renderPanelHtml(panelToken, port) {
       startPolling();
     } else {
       busyBanner.hidden = true;
-      stopPolling();
+      if (!data.refreshing) stopPolling();
+      else startPolling();
     }
 
     const rows = Array.isArray(data.accounts) ? data.accounts : [];
@@ -733,9 +734,9 @@ export function renderPanelHtml(panelToken, port) {
     sendHeight();
   }
 
-  async function refresh() {
+  async function refresh(force = false) {
     try {
-      const data = await apiGet("/api/status");
+      const data = await apiGet(force ? "/api/status?refresh=1" : "/api/status");
       renderStatus(data);
     } catch (e) {
       accountsEl.replaceChildren();
@@ -822,7 +823,7 @@ export function renderPanelHtml(panelToken, port) {
       showMsg(e.message || String(e), "err");
     }
   };
-  btnRefresh.onclick = () => { confirmDeleteEmail = ""; refresh(); };
+  btnRefresh.onclick = () => { confirmDeleteEmail = ""; refresh(true); };
   btnMask.onclick = () => {
     maskEmails = !maskEmails;
     btnMask.classList.toggle("on", maskEmails);

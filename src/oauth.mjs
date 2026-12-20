@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
@@ -326,6 +326,20 @@ export function importTokensToMagpieCodex(tokenResult) {
   }
 }
 
+function parseCodexAccountsJson(stdout) {
+  try {
+    const arr = JSON.parse(stdout || "[]")
+    if (!Array.isArray(arr)) return []
+    return arr.map((a) => ({
+      ...a,
+      email: normalizeEmail(a?.user || ""),
+      isLapsed: Boolean(a?.lapsed) || /sign-in has expired|expired|signed out|re-?auth/i.test(String(a?.error || "")),
+    }))
+  } catch {
+    return []
+  }
+}
+
 export function queryMagpieCodexAccounts() {
   const bin = resolveMagpieBin()
   const res = spawnSync(bin, ["accounts", "codex", "--json"], {
@@ -336,15 +350,42 @@ export function queryMagpieCodexAccounts() {
   if (res.error || res.status !== 0) {
     return []
   }
-  try {
-    const arr = JSON.parse(res.stdout || "[]")
-    if (!Array.isArray(arr)) return []
-    return arr.map((a) => ({
-      ...a,
-      email: normalizeEmail(a?.user || ""),
-      isLapsed: Boolean(a?.lapsed) || /sign-in has expired|expired|signed out|re-?auth/i.test(String(a?.error || "")),
-    }))
-  } catch {
-    return []
-  }
+  return parseCodexAccountsJson(res.stdout)
+}
+
+export function queryMagpieCodexAccountsAsync(timeoutMs = 20_000) {
+  return new Promise((resolve) => {
+    const bin = resolveMagpieBin()
+    let settled = false
+    const finish = (val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(val)
+    }
+    let child
+    try {
+      child = spawn(bin, ["accounts", "codex", "--json"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      })
+    } catch {
+      finish(null)
+      return
+    }
+    const chunks = []
+    child.stdout?.on("data", (d) => chunks.push(d))
+    child.once("error", () => finish(null))
+    child.once("close", (code) => {
+      if (code !== 0) {
+        finish(null)
+        return
+      }
+      finish(parseCodexAccountsJson(Buffer.concat(chunks).toString("utf8")))
+    })
+    const timer = setTimeout(() => {
+      try { child.kill() } catch {}
+      finish(null)
+    }, timeoutMs)
+  })
 }
