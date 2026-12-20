@@ -212,6 +212,11 @@ function activeProxyUrl() {
   ).trim()
 }
 
+function isTransientNetworkError(err) {
+  const s = `${err?.code || ""} ${err?.message || err || ""}`
+  return /ECONNRESET|ConnectionClosed|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|socket|TLS|EOF|fetch failed|proxyconnect|timeout|timed out/i.test(s)
+}
+
 export async function exchangeCodeForTokens(code, verifier, signal) {
   const body = new URLSearchParams({
     grant_type: "authorization_code",
@@ -230,8 +235,22 @@ export async function exchangeCodeForTokens(code, verifier, signal) {
   const proxy = activeProxyUrl()
   if (proxy) opts.proxy = proxy
 
-  const res = await fetch(OPENAI_TOKEN_URL, opts)
-  const text = await res.text()
+  let res
+  let text = ""
+  const maxAttempts = 3
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      res = await fetch(OPENAI_TOKEN_URL, opts)
+      text = await res.text()
+      break
+    } catch (e) {
+      if (signal?.aborted || e?.name === "AbortError" || !isTransientNetworkError(e) || attempt === maxAttempts) {
+        throw new Error(`换取 OpenAI Token 时网络中断（代理连接不稳定）: ${e?.message || e}`)
+      }
+      appendLog("oauth", `token exchange transient error (attempt ${attempt}/${maxAttempts}): ${e?.message || e}; retrying…`)
+      await new Promise((r) => setTimeout(r, attempt * 900))
+    }
+  }
   if (!res.ok) {
     throw new Error(`换取 OpenAI Token 失败 (HTTP ${res.status}): ${text.slice(0, 240)}`)
   }
@@ -254,6 +273,16 @@ export async function exchangeCodeForTokens(code, verifier, signal) {
   }
 }
 
+function summarizeImportError(rawOutput) {
+  const lines = String(rawOutput || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .filter((l) => !/^!\s*(Each account's sign-in is refreshed|That spends the file's sign-in)/i.test(l))
+  const joined = lines.join(" | ") || String(rawOutput || "").trim()
+  return joined.length > 320 ? joined.slice(-320) : joined
+}
+
 export function importTokensToMagpieCodex(tokenResult) {
   const tmpFile = path.join(os.tmpdir(), `magpie-codex-import-${process.pid}-${crypto.randomBytes(6).toString("hex")}.json`)
   const authDoc = {
@@ -270,18 +299,28 @@ export function importTokensToMagpieCodex(tokenResult) {
   fs.writeFileSync(tmpFile, JSON.stringify(authDoc, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
   try {
     const bin = resolveMagpieBin()
-    const res = spawnSync(bin, ["accounts", "import", "codex", tmpFile, "--yes"], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 30_000,
-    })
-    if (res.error) throw res.error
-    const out = `${res.stdout || ""}\n${res.stderr || ""}`.trim()
-    if (res.status !== 0) {
-      throw new Error(`导入 Magpie Codex 账号池失败 (exit ${res.status}): ${out.slice(0, 300)}`)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const res = spawnSync(bin, ["accounts", "import", "codex", tmpFile, "--yes"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 45_000,
+        env: process.env,
+      })
+      if (res.error) throw res.error
+      const out = `${res.stdout || ""}\n${res.stderr || ""}`.trim()
+      if (res.status === 0) {
+        appendLog("oauth", `imported codex account ${tokenResult.identity?.email || "(unknown)"} -> ${summarizeImportError(out).slice(0, 180)}`)
+        return out
+      }
+      const detail = summarizeImportError(out)
+      appendLog("oauth", `import failed (attempt ${attempt}/2) for ${tokenResult.identity?.email || "(unknown)"}: ${detail}`)
+      if (attempt === 1 && isTransientNetworkError(detail) && !/invalid_grant|token_revoked|reused/i.test(detail)) {
+        // Brief pause before retrying a transient network reset during Magpie's import refresh
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200)
+        continue
+      }
+      throw new Error(`导入 Magpie Codex 账号池失败 (exit ${res.status}): ${detail}`)
     }
-    appendLog("oauth", `imported codex account ${tokenResult.identity?.email || "(unknown)"} -> ${out.slice(0, 160)}`)
-    return out
   } finally {
     try { fs.rmSync(tmpFile, { force: true }) } catch {}
   }
