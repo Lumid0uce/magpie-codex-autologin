@@ -153,11 +153,18 @@ async function discoverPageTarget(debugPort, signal) {
 }
 
 // Read-only DOM inspection script: classifies current login page state without touching any CAPTCHA.
-const INSPECT_PAGE_EXPR = `(() => {
+export const INSPECT_PAGE_EXPR = `(() => {
   const url = location.href || "";
   const title = document.title || "";
   const bodyText = (document.body && document.body.innerText ? document.body.innerText : "").slice(0, 6000);
   const lowText = (title + "\\n" + bodyText).toLowerCase();
+
+  // 0) Detect Chromium / Edge transient network error pages (e.g. ERR_CONNECTION_CLOSED over proxy)
+  const netErrMatch = bodyText.match(
+    /\\b(ERR_(?:CONNECTION_CLOSED|CONNECTION_RESET|CONNECTION_ABORTED|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|TIMED_OUT|NETWORK_CHANGED|PROXY_CONNECTION_FAILED|EMPTY_RESPONSE|HTTP2_PROTOCOL_ERROR|SSL_PROTOCOL_ERROR|SOCKET_NOT_CONNECTED|ADDRESS_UNREACHABLE|NAME_NOT_RESOLVED|TUNNEL_CONNECTION_FAILED))\\b/i
+  );
+  const isChromeErrorPage = /^chrome-error:\\/\\//i.test(url) || Boolean(document.querySelector("#main-frame-error, .neterror"));
+  const networkErrorCode = netErrMatch ? netErrMatch[1].toUpperCase() : (isChromeErrorPage ? "CHROME_NETWORK_ERROR" : "");
 
   const isVisible = (el) => {
     if (!el || el.disabled) return false;
@@ -244,6 +251,7 @@ const INSPECT_PAGE_EXPR = `(() => {
     title,
     readyState: document.readyState,
     stylesheetCount,
+    networkErrorCode,
     humanChallenge,
     emailOtpRequired,
     credentialError,
@@ -326,7 +334,7 @@ async function clickButtonMatching(cdp, regexSource) {
   })()`)
 }
 
-async function runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef }) {
+async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef }) {
   let cdp = null
   let emailFilled = false
   let emailFilledAt = 0
@@ -335,6 +343,8 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
   let lastTotpCounter = -1
   let consentClicked = false
   let reloadCount = 0
+  let networkReloadCount = 0
+  let notifiedNetworkError = false
   let notifiedChallenge = false
   let notifiedEmailOtp = false
   let notifiedWorkspace = false
@@ -397,6 +407,47 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
         }
         lastErrorAt = 0
 
+        // Auto-reload transient Chromium/Edge network error pages (e.g. ERR_CONNECTION_CLOSED over proxy)
+        // Checked BEFORE origin guard because Chromium renders network error pages under chrome-error://chromewebdata/
+        if (state.networkErrorCode) {
+          if (networkReloadCount < 3) {
+            networkReloadCount++
+            const waitMs = 2000 + (networkReloadCount - 1) * 1000
+            appendLog(
+              "browser",
+              `${email}: network error page detected (${state.networkErrorCode}), waiting ${waitMs}ms and reloading (${networkReloadCount}/3)`,
+            )
+            const hadStartedAuth = emailFilled || passwordFilled || lastTotpCounter >= 0
+            emailFilled = false
+            emailFilledAt = 0
+            emailResubmitted = false
+            passwordFilled = false
+            consentClicked = false
+            await sleep(waitMs, signal)
+            let reloaded = await client.send("Page.reload", { ignoreCache: true }).then(() => true).catch(() => false)
+            if (!reloaded) {
+              reloaded = await client
+                .evalJson(`(() => { const b = document.querySelector("#reload-button"); if (b) { b.click(); return true; } return false; })()`)
+                .catch(() => false)
+            }
+            if (!reloaded && !hadStartedAuth && authUrl) {
+              await client.send("Page.navigate", { url: authUrl }).catch(() => {})
+            }
+            await sleep(2200, signal)
+            continue
+          }
+          if (!notifiedNetworkError) {
+            notifiedNetworkError = true
+            appendLog("browser", `${email}: network error persisted after 3 reloads (${state.networkErrorCode}), waiting for user`)
+            showWindowsNotice(
+              "代理连接异常",
+              `账号 ${email} 访问 OpenAI 登录页失败（${state.networkErrorCode}），已自动重试 3 次，请检查代理节点或在无痕窗口中点击刷新。`,
+            )
+          }
+          await sleep(1200, signal)
+          continue
+        }
+
         // Only act on OpenAI / Auth0 / ChatGPT auth origins
         if (!/https:\/\/([^/]*\.)?(openai\.com|chatgpt\.com)\//i.test(state.url)) {
           await sleep(700, signal)
@@ -408,6 +459,10 @@ async function runAutofillLoop({ debugPort, email, password, totpSecret, expecte
           await sleep(600, signal)
           continue
         }
+
+        // Reset network retry budget once an OpenAI page loads normally
+        networkReloadCount = 0
+        notifiedNetworkError = false
 
         // Detect broken CDN load (bare unstyled HTML where CSS/JS from cdn.oaistatic.com dropped over proxy)
         if (state.stylesheetCount === 0 && (state.emailCount > 0 || state.passwordCount > 0) && reloadCount < 2) {
@@ -748,7 +803,7 @@ export async function performCodexIncognitoLogin({
 
   const autofillPromise =
     mode === "autofill"
-      ? runAutofillLoop({ debugPort, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef })
+      ? runAutofillLoop({ debugPort, authUrl: pkce.authUrl, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef })
       : Promise.resolve()
 
   const closedWatchPromise = watchBrowserClosed({ profileTag, debugPort, mode, stopRef, signal, cdpConnectedRef })

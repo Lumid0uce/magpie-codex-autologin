@@ -37,7 +37,7 @@ const {
 } = await import("../src/state.mjs")
 const { createPkceState, startOAuthCallbackServer } = await import("../src/oauth.mjs")
 const { resolveBrowser } = await import("../src/paths.mjs")
-const { countBrowserProcessesByTag, killBrowserProcessesByTag } = await import("../src/browser-login.mjs")
+const { INSPECT_PAGE_EXPR, countBrowserProcessesByTag, killBrowserProcessesByTag } = await import("../src/browser-login.mjs")
 const { CodexAutoLoginService } = await import("../server.mjs")
 const hooksMod = await import("../hooks.mjs")
 
@@ -218,6 +218,23 @@ try {
     await cdpCall("Input.insertText", { text: "cdp-ok@example.com" })
     const val = await cdpCall("Runtime.evaluate", { expression: "document.getElementById('e').value", returnByValue: true })
     assert.equal(val?.result?.value, "cdp-ok@example.com")
+
+    // 7b. Verify Chromium/Edge network error page detection (e.g. ERR_CONNECTION_CLOSED / REFUSED)
+    const closedPort = await getFreePort()
+    await cdpCall("Page.navigate", { url: `http://127.0.0.1:${closedPort}/` })
+    let errState = null
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 300))
+      const evalRes = await cdpCall("Runtime.evaluate", { expression: INSPECT_PAGE_EXPR, returnByValue: true }).catch(() => null)
+      const st = evalRes?.result?.value
+      if (st?.networkErrorCode) {
+        errState = st
+        break
+      }
+    }
+    assert.ok(errState?.networkErrorCode, "INSPECT_PAGE_EXPR must detect Chromium/Edge network error page")
+    console.log(`[PASS] Network error page detection verified (${errState.networkErrorCode})`)
+
     await cdpCall("Browser.close").catch(() => {})
     ws.close()
     console.log(`[PASS] Isolated ${browser.kind} (${browser.incognitoFlag}) + CDP smoke test verified (webdriver=false)`)
