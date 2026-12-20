@@ -368,8 +368,8 @@ export function renderPanelHtml(panelToken, port) {
 
   <div class="toolbar">
     <div class="seg" role="radiogroup" aria-label="无痕登录模式">
-      <button type="button" id="modeAutofill" class="on" title="独立无痕窗口自动填邮箱、密码和实时 6 位 2FA，遇到验证停下来等你手动点过">无痕自动填表</button>
-      <button type="button" id="modeManual" title="纯原生无痕窗口（无调试端口）+ 剪贴板辅助，风控最低">纯原生无痕</button>
+      <button type="button" id="modeAutofill" class="on" title="独立无痕窗口自动填邮箱、密码和实时 6 位 2FA，仅在遇到人机验证或邮箱码时停下来等你点过">自动填表无痕</button>
+      <button type="button" id="modeManual" title="纯手动无痕窗口（不自动填表、无调试端口，最低风控），仅提供剪贴板辅助按钮">纯手动无痕</button>
     </div>
     <button type="button" class="btn primary" id="btnLogin">无痕登录并导入</button>
     <button type="button" class="btn" id="btnSave">仅保存凭据</button>
@@ -547,8 +547,9 @@ export function renderPanelHtml(panelToken, port) {
     const active = data.activeLock;
     const queueCount = Number(data.queueCount || 0);
     if (active && active.email) {
+      const modeTag = cfg.autoFill === false ? "【纯手动模式：不会自动填表，如需自动填请点上方「自动填表无痕」】" : "【自动填表模式：正在自动填邮箱 / 密码 / 6位 2FA】";
       busyText.textContent =
-        "正在为 " + formatEmail(active.email) + " 拉起无痕窗口登录…" +
+        "正在为 " + formatEmail(active.email) + " 拉起无痕窗口登录… " + modeTag +
         (queueCount > 0 ? "（队列还有 " + queueCount + " 个等待）" : "") +
         " 如出现人机验证、邮箱验证码或工作空间选择，请在无痕窗口中手动完成。";
       busyBanner.hidden = false;
