@@ -34,6 +34,7 @@
     "panels": [
       {
         "slot": "provider",
+        "providers": ["codex"],
         "title": "2FA Auto-Login",
         "titles": {
           "zh": "2FA 自动登录",
