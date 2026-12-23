@@ -49,7 +49,7 @@ export function renderPanelHtml(panelToken, port) {
   /* Magpie-style inset field */
   textarea {
     width: 100%;
-    min-height: 62px;
+    min-height: 82px;
     resize: vertical;
     padding: 8px 10px;
     border-radius: 7px;
@@ -374,7 +374,8 @@ export function renderPanelHtml(panelToken, port) {
 </head>
 <body>
 <div class="stack" id="root">
-  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA（可选第4段 ----邮箱取码URL；支持多行或拖入 .txt / .json 文件）&#10;例如：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
+  <textarea id="triplets" placeholder="每行一个：邮箱 + 密码 + 2FA + 邮箱验证地址（第4列可选，触发邮箱验证码时才请求；分隔符自动识别：———— / ---- / —— / -- / 空格 / Tab / 逗号 / 分号 / 竖线）&#10;例如：abc789@test.com----密码----2fa&#10;或：abc789@test.com----密码----2fa----邮箱验证地址&#10;或：abc789@test.com----密码----clientId----refreshToken" spellcheck="false"></textarea>
+  <div id="detectHint" class="hint" hidden></div>
   <input type="file" id="fileImport" accept=".txt,.csv,.json,text/plain" hidden>
 
   <div class="toolbar">
@@ -483,6 +484,7 @@ export function renderPanelHtml(panelToken, port) {
 
   const $ = (id) => document.getElementById(id);
   const tripletsEl = $("triplets");
+  const detectHint = $("detectHint");
   const modeAutofillBtn = $("modeAutofill");
   const modeManualBtn = $("modeManual");
   const btnLogin = $("btnLogin");
@@ -573,7 +575,7 @@ export function renderPanelHtml(panelToken, port) {
       return;
     }
     exportText.textContent =
-      "将从本机 DPAPI 解密并导出全部 " + vaultCount + " 个已托管账号（明文 账号----密码----2FA，含可选邮箱取码链接）。" +
+      "将从本机 DPAPI 解密并导出全部 " + vaultCount + " 个已托管账号（保留原始 2FA / 邮箱取码链接 / Outlook OAuth 字段）。" +
       "发给朋友或迁移电脑时，请对方导入后各自无痕登录，拿独立登录态就不会互相顶号。";
     exportBanner.hidden = false;
     sendHeight();
@@ -616,7 +618,7 @@ export function renderPanelHtml(panelToken, port) {
       wasBusy = true;
       postBusyRefreshed = false;
       const activeRow = rows.find((r) => r.email === active.email);
-      const hasMailApi = Boolean(activeRow && activeRow.hasEmailCodeUrl);
+      const hasMailApi = Boolean(activeRow && (activeRow.hasEmailCodeUrl || activeRow.hasMsOauth));
       const modeTag = cfg.autoFill === false
         ? "【纯手动模式：不会自动填表，如需自动填请点上方「自动填表无痕」】"
         : (hasMailApi
@@ -722,6 +724,12 @@ export function renderPanelHtml(panelToken, port) {
         mc.className = "pill mail";
         mc.textContent = "邮箱接码";
         top.append(mc);
+      }
+      if (r.hasVault && r.hasMsOauth) {
+        const oc = document.createElement("span");
+        oc.className = "pill mail";
+        oc.textContent = "Outlook接码";
+        top.append(oc);
       }
       if (r.isLapsed) {
         const lc = document.createElement("span");
@@ -855,10 +863,90 @@ export function renderPanelHtml(panelToken, port) {
     pollTimer = null;
   }
 
+  function updateDetectPreview() {
+    const raw = tripletsEl.value.replace(/^\\uFEFF/, "").trim();
+    if (!raw) {
+      detectHint.hidden = true;
+      detectHint.textContent = "";
+      sendHeight();
+      return;
+    }
+    if (raw.startsWith("{") || raw.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : (parsed?.accounts || parsed?.entries || []);
+        if (Array.isArray(list)) {
+          detectHint.textContent = "已识别 JSON 导入格式：" + list.length + " 条记录";
+          detectHint.hidden = false;
+          sendHeight();
+          return;
+        }
+      } catch {}
+    }
+    const emailRe = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const urlRe = /^https?:\\/\\//i;
+    const seps = [
+      ["----", (s) => s.split("----")],
+      ["————", (s) => s.split(/—{4,}/)],
+      ["——", (s) => s.split(/—{2,}/)],
+      ["Tab", (s) => s.split(/\\t+/)],
+      ["|", (s) => s.split(/[|｜]+/)],
+      [";", (s) => s.split(/[;；]+/)],
+      [",", (s) => s.split(/[,，]+/)],
+      ["--", (s) => s.split(/--/)],
+      ["空格", (s) => s.split(/[ \\u3000]+/)],
+    ];
+    let ok = 0, bad = 0, nUrl = 0, nMs = 0, nTotp = 0;
+    const usedSeps = new Set();
+    for (const ln of raw.split(/\\r?\\n/)) {
+      const t = ln.trim();
+      if (!t || t.startsWith("#") || t.startsWith("//")) continue;
+      let hit = null;
+      for (const [name, fn] of seps) {
+        const ps = fn(t);
+        if (ps.length >= 3 && emailRe.test(ps[0].trim())) { hit = [name, ps]; break; }
+      }
+      if (!hit) { bad++; continue; }
+      const [name, ps] = hit;
+      while (ps.length > 3 && !ps[ps.length - 1].trim()) ps.pop();
+      if (ps.length < 3) { bad++; continue; }
+      usedSeps.add(name);
+      ok++;
+      const last = ps[ps.length - 1].trim();
+      const prev = ps.length >= 2 ? ps[ps.length - 2].trim() : "";
+      if (ps.length >= 4 && uuidRe.test(prev) && last.length >= 40 && !urlRe.test(last)) {
+        nMs++;
+        if (ps.length >= 5 && ps[ps.length - 3].trim() && !/^(-|none|null|无)$/i.test(ps[ps.length - 3].trim())) nTotp++;
+      } else if (urlRe.test(last)) {
+        nUrl++;
+        if (ps.length >= 4 && prev && !/^(-|none|null|无)$/i.test(prev)) nTotp++;
+      } else if (ps.length >= 4 && urlRe.test(prev)) {
+        nUrl++;
+        nTotp++;
+      } else {
+        nTotp++;
+      }
+    }
+    const parts = [];
+    if (ok > 0) {
+      const tags = [];
+      if (nTotp > 0) tags.push("2FA ×" + nTotp);
+      if (nUrl > 0) tags.push("邮箱接码 ×" + nUrl);
+      if (nMs > 0) tags.push("Outlook OAuth ×" + nMs);
+      parts.push("已自动识别 " + ok + " 行（分隔符：" + [...usedSeps].join(" / ") + (tags.length ? "；" + tags.join("、") : "") + "）");
+    }
+    if (bad > 0) parts.push(bad + " 行待检查");
+    detectHint.textContent = parts.join(" · ");
+    detectHint.hidden = parts.length === 0;
+    sendHeight();
+  }
+  tripletsEl.addEventListener("input", updateDetectPreview);
+
   async function submitEnroll(loginNow) {
     const raw = tripletsEl.value.trim();
     if (!raw) {
-      showMsg("请先在上方粘贴至少一行 账号----密码----2FA", "err");
+      showMsg("请先在上方粘贴至少一行账号凭据（邮箱 + 密码 + 2FA / 邮箱接码）", "err");
       tripletsEl.focus();
       return;
     }
@@ -870,7 +958,10 @@ export function renderPanelHtml(panelToken, port) {
         mode: currentMode,
         loginNow,
       });
-      if (res.saved?.length) tripletsEl.value = "";
+      if (res.saved?.length) {
+        tripletsEl.value = "";
+        updateDetectPreview();
+      }
       const parts = [];
       if (res.saved?.length) {
         parts.push(
@@ -936,6 +1027,7 @@ export function renderPanelHtml(panelToken, port) {
         return;
       }
       tripletsEl.value = raw;
+      updateDetectPreview();
       tripletsEl.focus();
       let approx = 0;
       if (raw.startsWith("{") || raw.startsWith("[")) {

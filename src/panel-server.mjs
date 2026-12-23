@@ -4,7 +4,7 @@ import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
-import { fetchEmailCodeOnce } from "./email-code.mjs"
+import { fetchAnyEmailCodeOnce, hasMailCodeSource } from "./email-code.mjs"
 import { copyToClipboard } from "./notify.mjs"
 import { queryMagpieCodexAccountsAsync } from "./oauth.mjs"
 import { renderPanelHtml } from "./panel-ui.mjs"
@@ -26,6 +26,7 @@ import {
   hasCredential,
   listVaultEntries,
   removeCredential,
+  updateCredentialMsRefreshToken,
   upsertCredential,
 } from "./vault.mjs"
 
@@ -188,6 +189,7 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
       hasVault: false,
       hasTotp: false,
       hasEmailCodeUrl: false,
+      hasMsOauth: false,
       mode: "autofill",
     })
   }
@@ -198,6 +200,7 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
       existing.hasVault = true
       existing.hasTotp = Boolean(v.hasTotp)
       existing.hasEmailCodeUrl = Boolean(v.hasEmailCodeUrl)
+      existing.hasMsOauth = Boolean(v.hasMsOauth)
       existing.mode = v.mode || "autofill"
     } else {
       byEmail.set(v.email, {
@@ -210,6 +213,7 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
         hasVault: true,
         hasTotp: Boolean(v.hasTotp),
         hasEmailCodeUrl: Boolean(v.hasEmailCodeUrl),
+        hasMsOauth: Boolean(v.hasMsOauth),
         mode: v.mode || "autofill",
       })
     }
@@ -295,6 +299,7 @@ export async function startPanelServer(options = {}) {
           const loginNow = Boolean(body.loginNow)
           const { accounts: codexAccounts } = await getCodexAccountsFast({ maxWaitMs: 1200 })
           const saved = []
+          const stats = { totp: 0, emailCodeUrl: 0, msOauth: 0 }
 
           for (const item of results) {
             const matched = codexAccounts.find((a) => a.email === item.email)
@@ -303,9 +308,14 @@ export async function startPanelServer(options = {}) {
               password: item.password,
               totpSecret: item.totpSecret,
               emailCodeUrl: item.emailCodeUrl || "",
+              msClientId: item.msClientId || "",
+              msRefreshToken: item.msRefreshToken || "",
               mode,
               expectedPlan: matched?.plan || "",
             })
+            if (item.totpSecret) stats.totp++
+            if (item.emailCodeUrl) stats.emailCodeUrl++
+            if (item.msClientId && item.msRefreshToken) stats.msOauth++
             clearAccountCooldown(item.email)
             saved.push(item.email)
             if (loginNow) enqueueRelogin(item.email, true)
@@ -316,7 +326,7 @@ export async function startPanelServer(options = {}) {
             spawnReloginWorker([])
           }
 
-          sendJson(res, 200, { ok: true, saved, errors })
+          sendJson(res, 200, { ok: true, saved, errors, stats })
           return
         }
 
@@ -408,13 +418,23 @@ export async function startPanelServer(options = {}) {
             return
           }
           if (step === "email-code") {
-            if (!cred.emailCodeUrl) {
-              sendJson(res, 400, { error: "该账号未保存邮箱取码链接" })
+            if (!hasMailCodeSource(cred)) {
+              sendJson(res, 400, { error: "该账号未保存邮箱取码链接或 Microsoft OAuth 凭据" })
               return
             }
-            const mailRes = await fetchEmailCodeOnce(cred.emailCodeUrl)
+            const mailRes = await fetchAnyEmailCodeOnce({
+              email: cred.email,
+              emailCodeUrl: cred.emailCodeUrl,
+              msClientId: cred.msClientId,
+              msRefreshToken: cred.msRefreshToken,
+              onTokenRotated: (nextTok) => {
+                try {
+                  updateCredentialMsRefreshToken(cred.email, nextTok)
+                } catch {}
+              },
+            })
             if (!mailRes.code) {
-              sendJson(res, 404, { error: "邮箱取码接口暂未收到 6 位验证码，请稍后再试" })
+              sendJson(res, 404, { error: "邮箱中暂未收到 6 位验证码，请稍后再试" })
               return
             }
             copyToClipboard(mailRes.code)
@@ -451,7 +471,7 @@ export async function startPanelServer(options = {}) {
           const filePath = path.join(dir, fileName)
           const header = [
             `# Magpie ChatGPT 2FA Auto-Login Export (${new Date().toISOString()})`,
-            "# Format: email----password----2fa_secret (optional 4th field: ----email_code_url)",
+            "# Formats: email----password----2fa | email----password----2fa----email_code_url | email----password----clientId----refreshToken",
             "# Tip: Import on each computer and sign in independently so OpenAI refresh tokens never conflict.",
             "",
           ].join("\r\n")

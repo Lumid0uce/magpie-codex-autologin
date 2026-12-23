@@ -28,8 +28,8 @@ const testExportDir = path.join(testCfgDir, "exports")
 process.env.MAGPIE_CODEX_EXPORT_DIR = testExportDir
 
 const { parseTripletLine, parseTripletBatch, parseImportText, formatTripletLine, generateTotp, normalizeEmail } = await import("../src/triplet.mjs")
-const { extractEmailCodeFromPayload, pollEmailVerificationCode } = await import("../src/email-code.mjs")
-const { upsertCredential, getCredential, listVaultEntries, exportAllCredentials, removeCredential } = await import("../src/vault.mjs")
+const { extractEmailCodeFromPayload, pollEmailVerificationCode, fetchMsOAuthEmailCodeOnce } = await import("../src/email-code.mjs")
+const { upsertCredential, getCredential, listVaultEntries, exportAllCredentials, removeCredential, updateCredentialMsRefreshToken } = await import("../src/vault.mjs")
 const {
   acquireReloginLock,
   canAutoRelogin,
@@ -74,18 +74,53 @@ try {
   const pMailOnly = parseTripletLine("mailonly@example.com----OnlyMailPass----https://mail-api.example.test/code")
   assert.equal(pMailOnly.totpSecret, "")
   assert.equal(pMailOnly.emailCodeUrl, "https://mail-api.example.test/code")
+  assert.equal(formatTripletLine(pMailOnly), "mailonly@example.com----OnlyMailPass----https://mail-api.example.test/code")
 
-  assert.equal(normalizeEmail("Alice@Example.com · Team"), "alice@example.com")
-  const batch = parseTripletBatch(`
+  // Auto-detected delimiters: ———— / —— / -- / Tab / | / ; / , / spaces + reversed URL/2FA + trailing empty sep
+  const fakeCid = "9e5f94bc-e8a4-4e73-b8be-63364c29d753"
+  const fakeRtok = "M.C501_BAY.0.U.-FakeRefreshTokenPayloadForUnitTestOnly1234567890"
+  const delimCases = [
+    ["em4", `a@test.com————pw1————JBSWY3DPEHPK3PXP`, "————", "pw1", "JBSWY3DPEHPK3PXP", "", ""],
+    ["em2", `a@test.com——pw2——JBSWY3DPEHPK3PXP——https://mail-api.example.test/c`, "——", "pw2", "JBSWY3DPEHPK3PXP", "https://mail-api.example.test/c", ""],
+    ["dash2", `a@test.com--pw3--JBSWY3DPEHPK3PXP`, "--", "pw3", "JBSWY3DPEHPK3PXP", "", ""],
+    ["tab", `a@test.com\tpw4\tJBSWY3DPEHPK3PXP\thttps://mail-api.example.test/t`, "Tab", "pw4", "JBSWY3DPEHPK3PXP", "https://mail-api.example.test/t", ""],
+    ["pipe", `a@test.com｜pw5｜${fakeCid}｜${fakeRtok}`, "|", "pw5", "", "", fakeCid],
+    ["semi", `a@test.com；pw6；JBSWY3DPEHPK3PXP`, ";", "pw6", "JBSWY3DPEHPK3PXP", "", ""],
+    ["comma", `a@test.com，pw7，JBSWY3DPEHPK3PXP`, ",", "pw7", "JBSWY3DPEHPK3PXP", "", ""],
+    ["space", `a--b@test.com   pw8   JBSWY3DPEHPK3PXP`, "空格", "pw8", "JBSWY3DPEHPK3PXP", "", ""],
+    ["ms5", `a@test.com----pw9----JBSWY3DPEHPK3PXP----${fakeCid}----${fakeRtok}`, "----", "pw9", "JBSWY3DPEHPK3PXP", "", fakeCid],
+    ["rev", `a@test.com----pw10----https://mail-api.example.test/r----JBSWY3DPEHPK3PXP`, "----", "pw10", "JBSWY3DPEHPK3PXP", "https://mail-api.example.test/r", ""],
+    ["trail", `a@test.com----pw11----JBSWY3DPEHPK3PXP----`, "----", "pw11", "JBSWY3DPEHPK3PXP", "", ""],
+  ]
+  for (const [label, line, expDelim, expPw, expTotp, expUrl, expCid] of delimCases) {
+    const parsed = parseTripletLine(line)
+    assert.equal(parsed.delimiter, expDelim, `${label} delimiter mismatch`)
+    assert.equal(parsed.password, expPw, `${label} password mismatch`)
+    assert.equal(parsed.totpSecret, expTotp, `${label} totp mismatch`)
+    assert.equal(parsed.emailCodeUrl, expUrl, `${label} url mismatch`)
+    assert.equal(parsed.msClientId, expCid, `${label} clientId mismatch`)
+    if (expCid) {
+      assert.equal(parsed.msRefreshToken, fakeRtok, `${label} refreshToken mismatch`)
+      const rt = parseTripletLine(formatTripletLine(parsed))
+      assert.equal(rt.msClientId, fakeCid, `${label} roundtrip clientId`)
+      assert.equal(rt.msRefreshToken, fakeRtok, `${label} roundtrip refreshToken`)
+      assert.equal(rt.totpSecret, expTotp, `${label} roundtrip totp`)
+    }
+  }
+  const mixedBatch = parseTripletBatch(`
     # comment
     a@example.com----pw1----JBSWY3DPEHPK3PXP
     badline
-    b@example.com----pw2----otpauth://totp/OpenAI:b?secret=JBSWY3DPEHPK3PXP----https://mail-api.example.test/b
+    b@example.com\tpw2\totpauth://totp/OpenAI:b?secret=JBSWY3DPEHPK3PXP\thttps://mail-api.example.test/b
+    c@outlook.com----pw3----${fakeCid}----${fakeRtok}
   `)
-  assert.equal(batch.results.length, 2)
-  assert.equal(batch.results[1].emailCodeUrl, "https://mail-api.example.test/b")
-  assert.equal(batch.errors.length, 1)
-  console.log("[PASS] Triplet & 4-part parser / formatter verified")
+  assert.equal(mixedBatch.results.length, 3)
+  assert.equal(mixedBatch.results[1].emailCodeUrl, "https://mail-api.example.test/b")
+  assert.equal(mixedBatch.results[2].msClientId, fakeCid)
+  assert.equal(mixedBatch.errors.length, 1)
+
+  assert.equal(normalizeEmail("Alice@Example.com · Team"), "alice@example.com")
+  console.log("[PASS] Auto-delimiter & multi-format parser / formatter verified")
 
   // 2b. On-demand email verification code parser & poller (icmail-shaped JSON + freshness + ignoreCodes)
   const plainMail = extractEmailCodeFromPayload("Your temporary ChatGPT login code is 778899. Do not share.")
@@ -134,27 +169,97 @@ try {
   }
   console.log("[PASS] On-demand email code extraction & freshness polling verified")
 
-  // 3. Windows DPAPI encrypted vault roundtrip (including optional emailCodeUrl)
+  // 2c. Microsoft OAuth2 (clientId + refreshToken) Graph API email code reader & token rotation
+  const msPort = await getFreePort()
+  const msServer = http.createServer((req, res) => {
+    if (req.url === "/token" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          access_token: "fake-graph-access",
+          refresh_token: "M.C501_BAY.0.U.-RotatedFakeRefreshToken12345678901234567890",
+          scope: "https://graph.microsoft.com/Mail.Read offline_access",
+        }),
+      )
+      return
+    }
+    if (String(req.url || "").startsWith("/me/messages")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          value: [
+            // Newer unrelated message should lose to OpenAI verification mail
+            {
+              from: { emailAddress: { address: "promo@shop.example", name: "Shop" } },
+              subject: "Order 999888 shipped",
+              bodyPreview: "Your order 999888 is on the way",
+              body: { content: "999888" },
+              receivedDateTime: new Date((nowSec + 10) * 1000).toISOString(),
+            },
+            {
+              from: { emailAddress: { address: "noreply@tm.openai.com", name: "ChatGPT" } },
+              subject: "Your temporary ChatGPT login code",
+              bodyPreview: "Your verification code is 482910",
+              body: { content: "<p>Enter code <b>482910</b></p>" },
+              receivedDateTime: new Date((nowSec + 2) * 1000).toISOString(),
+            },
+          ],
+        }),
+      )
+      return
+    }
+    res.writeHead(200, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ value: [] }))
+  })
+  await new Promise((r) => msServer.listen(msPort, "127.0.0.1", r))
+  try {
+    let rotated = ""
+    const msRes = await fetchMsOAuthEmailCodeOnce({
+      email: "c@outlook.com",
+      clientId: fakeCid,
+      refreshToken: fakeRtok,
+      minReceivedAtSec: nowSec - 20,
+      tokenUrl: `http://127.0.0.1:${msPort}/token`,
+      graphBase: `http://127.0.0.1:${msPort}`,
+      onTokenRotated: (t) => { rotated = t },
+    })
+    assert.equal(msRes.code, "482910")
+    assert.equal(rotated, "M.C501_BAY.0.U.-RotatedFakeRefreshToken12345678901234567890")
+  } finally {
+    msServer.close()
+  }
+  console.log("[PASS] Microsoft OAuth2 Graph API email code reader & token rotation verified")
+
+  // 3. Windows DPAPI encrypted vault roundtrip (including optional emailCodeUrl & Microsoft OAuth)
   const fakeMailUrl = "https://mail-api.example.test/api/free/v4/getcode?id=dpapi-test@example.com"
   upsertCredential({
     email: "dpapi-test@example.com",
     password: "S3cret!@#Password",
     totpSecret: "JBSWY3DPEHPK3PXP",
     emailCodeUrl: fakeMailUrl,
+    msClientId: fakeCid,
+    msRefreshToken: fakeRtok,
     mode: "autofill",
   })
   const rawVault = fs.readFileSync(path.join(testCfgDir, "codex-autologin", "vault.json"), "utf8")
   assert.ok(!rawVault.includes("S3cret!@#Password"), "password must never appear in plaintext on disk")
   assert.ok(!rawVault.includes("JBSWY3DPEHPK3PXP"), "totpSecret must never appear in plaintext on disk")
   assert.ok(!rawVault.includes(fakeMailUrl), "emailCodeUrl must never appear in plaintext on disk")
+  assert.ok(!rawVault.includes(fakeCid), "msClientId must never appear in plaintext on disk")
+  assert.ok(!rawVault.includes(fakeRtok), "msRefreshToken must never appear in plaintext on disk")
   const loaded = getCredential("dpapi-test@example.com")
   assert.equal(loaded.password, "S3cret!@#Password")
   assert.equal(loaded.totpSecret, "JBSWY3DPEHPK3PXP")
   assert.equal(loaded.emailCodeUrl, fakeMailUrl)
+  assert.equal(loaded.msClientId, fakeCid)
+  assert.equal(loaded.msRefreshToken, fakeRtok)
+  assert.equal(updateCredentialMsRefreshToken("dpapi-test@example.com", fakeRtok + "_v2"), true)
+  assert.equal(getCredential("dpapi-test@example.com").msRefreshToken, fakeRtok + "_v2")
   const vaultList = listVaultEntries()
   assert.equal(vaultList.length, 1)
   assert.equal(vaultList[0].hasTotp, true)
   assert.equal(vaultList[0].hasEmailCodeUrl, true)
+  assert.equal(vaultList[0].hasMsOauth, true)
   assert.equal(removeCredential("dpapi-test@example.com"), true)
   console.log("[PASS] Windows DPAPI encrypted vault verified (zero plaintext on disk)")
 
@@ -220,31 +325,42 @@ try {
   })
   assert.equal(noTokRes.status, 403)
 
-  // Valid Origin:null + X-Panel-Token POST works (including optional 4th field emailCodeUrl)
+  // Valid Origin:null + X-Panel-Token POST works (including 4-part URL & Outlook OAuth with auto-detected delimiter)
   const panelMailUrl = "https://mail-api.example.test/api/free/v4/getcode?id=panel-user@example.com"
   const enrollRes = await fetch(`http://127.0.0.1:${testPanelPort}/api/enroll`, {
     method: "POST",
     headers: { Origin: "null", "Content-Type": "application/json", "X-Panel-Token": token },
     body: JSON.stringify({
-      text: `panel-user@example.com----MyPass123----JBSWY3DPEHPK3PXP----${panelMailUrl}`,
+      text: [
+        `panel-user@example.com----MyPass123----JBSWY3DPEHPK3PXP----${panelMailUrl}`,
+        `outlook-user@outlook.com————OutPass456————${fakeCid}————${fakeRtok}`,
+      ].join("\n"),
       mode: "autofill",
       loginNow: false,
     }),
   })
   assert.equal(enrollRes.status, 200)
   const enrollData = await enrollRes.json()
-  assert.deepEqual(enrollData.saved, ["panel-user@example.com"])
+  assert.deepEqual(enrollData.saved, ["panel-user@example.com", "outlook-user@outlook.com"])
+  assert.deepEqual(enrollData.stats, { totp: 1, emailCodeUrl: 1, msOauth: 1 })
 
   const stRes = await fetch(`http://127.0.0.1:${testPanelPort}/api/status`, { headers: { Origin: "null" } })
   assert.equal(stRes.status, 200)
   const stRaw = await stRes.text()
   assert.ok(!stRaw.includes("MyPass123"), "/api/status must never leak password")
   assert.ok(!stRaw.includes(panelMailUrl), "/api/status must never leak emailCodeUrl")
+  assert.ok(!stRaw.includes(fakeCid), "/api/status must never leak msClientId")
+  assert.ok(!stRaw.includes(fakeRtok), "/api/status must never leak msRefreshToken")
   const stData = JSON.parse(stRaw)
   assert.equal(typeof stData.hasCodexSnapshot, "boolean")
   assert.ok(
     stData.accounts.some(
       (a) => a.email === "panel-user@example.com" && a.hasVault === true && a.hasTotp === true && a.hasEmailCodeUrl === true,
+    ),
+  )
+  assert.ok(
+    stData.accounts.some(
+      (a) => a.email === "outlook-user@outlook.com" && a.hasVault === true && a.hasTotp === false && a.hasMsOauth === true,
     ),
   )
 
@@ -266,23 +382,28 @@ try {
   assert.ok(!expTextRaw.includes("MyPass123"), "HTTP export response must not leak plaintext password")
   assert.ok(!expTextRaw.includes("JBSWY3DPEHPK3PXP"), "HTTP export response must not leak plaintext 2FA secret")
   assert.ok(!expTextRaw.includes(panelMailUrl), "HTTP export response must not leak plaintext emailCodeUrl")
+  assert.ok(!expTextRaw.includes(fakeRtok), "HTTP export response must not leak plaintext msRefreshToken")
   const expData = JSON.parse(expTextRaw)
-  assert.equal(expData.count, 1)
+  assert.equal(expData.count, 2)
   assert.ok(expData.filePath && fs.existsSync(expData.filePath))
   const exportedFileBody = fs.readFileSync(expData.filePath, "utf8")
   const reParsedTxt = parseImportText("\uFEFF" + exportedFileBody)
   assert.equal(reParsedTxt.errors.length, 0)
-  assert.equal(reParsedTxt.results.length, 1)
-  assert.equal(reParsedTxt.results[0].email, "panel-user@example.com")
-  assert.equal(reParsedTxt.results[0].password, "MyPass123")
-  assert.equal(reParsedTxt.results[0].totpSecret, "JBSWY3DPEHPK3PXP")
-  assert.equal(reParsedTxt.results[0].emailCodeUrl, panelMailUrl)
+  assert.equal(reParsedTxt.results.length, 2)
+  const pOut = reParsedTxt.results.find((r) => r.email === "outlook-user@outlook.com")
+  const pUrl = reParsedTxt.results.find((r) => r.email === "panel-user@example.com")
+  assert.equal(pUrl.password, "MyPass123")
+  assert.equal(pUrl.totpSecret, "JBSWY3DPEHPK3PXP")
+  assert.equal(pUrl.emailCodeUrl, panelMailUrl)
+  assert.equal(pOut.password, "OutPass456")
+  assert.equal(pOut.msClientId, fakeCid)
+  assert.equal(pOut.msRefreshToken, fakeRtok)
 
   const reParsedJson = parseImportText(JSON.stringify({ accounts: exportAllCredentials() }))
   assert.equal(reParsedJson.errors.length, 0)
-  assert.equal(reParsedJson.results.length, 1)
-  assert.equal(reParsedJson.results[0].password, "MyPass123")
-  assert.equal(reParsedJson.results[0].emailCodeUrl, panelMailUrl)
+  assert.equal(reParsedJson.results.length, 2)
+  assert.equal(reParsedJson.results.find((r) => r.email === "panel-user@example.com").emailCodeUrl, panelMailUrl)
+  assert.equal(reParsedJson.results.find((r) => r.email === "outlook-user@outlook.com").msRefreshToken, fakeRtok)
 
   console.log("[PASS] Embedded provider panel service (CORS, CSRF token, /api/enroll, /api/status, /api/export & import roundtrip) verified")
 

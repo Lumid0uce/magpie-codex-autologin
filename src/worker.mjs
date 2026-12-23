@@ -13,7 +13,7 @@ import {
   recordReloginSuccess,
 } from "./state.mjs"
 import { normalizeEmail } from "./triplet.mjs"
-import { getCredential, hasCredential, updateVaultMeta } from "./vault.mjs"
+import { getCredential, hasCredential, updateCredentialMsRefreshToken, updateVaultMeta } from "./vault.mjs"
 
 function parseArgs(argv) {
   let email = ""
@@ -74,6 +74,15 @@ async function processOne(email, force) {
       password: cred.password,
       totpSecret: cred.totpSecret,
       emailCodeUrl: cred.emailCodeUrl || "",
+      msClientId: cred.msClientId || "",
+      msRefreshToken: cred.msRefreshToken || "",
+      onMsTokenRotated: (nextTok) => {
+        try {
+          updateCredentialMsRefreshToken(key, nextTok)
+        } catch (err) {
+          appendLog("vault", `failed persisting rotated token for ${key}: ${err?.message || err}`)
+        }
+      },
       mode: effectiveMode,
       expectedPlan,
       timeoutMs: 180_000,

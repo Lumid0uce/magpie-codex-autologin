@@ -87,6 +87,33 @@ export async function waitFreshTotp(secret, minRemainingSec = 5, signal) {
   return generateTotp(secret)
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function isUuid(raw) {
+  return UUID_RE.test(String(raw ?? "").trim())
+}
+
+export function isLikelyRefreshToken(raw) {
+  const s = String(raw ?? "").trim()
+  if (s.length < 40 || isHttpUrl(s) || /\s/.test(s)) return false
+  // Microsoft OAuth refresh tokens typically start with M.C / 0.A / 1.A or contain non-Base32 characters
+  if (/^(M\.[A-Z0-9]|0\.A|1\.A)/i.test(s)) return true
+  if (s.length >= 60 && !/^[A-Z2-7=-]+$/i.test(s)) return true
+  return false
+}
+
+export function isLikelyTotpSecret(raw) {
+  const s = String(raw ?? "").trim()
+  if (!s || isHttpUrl(s) || isUuid(s) || isLikelyRefreshToken(s)) return false
+  try {
+    decodeBase32(s)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function isHttpUrl(raw) {
   const s = String(raw ?? "").trim()
   if (!/^https?:\/\//i.test(s)) return false
@@ -98,36 +125,98 @@ export function isHttpUrl(raw) {
   }
 }
 
+const DELIMITER_SPECS = [
+  { name: "----", split: (s) => s.split("----"), join: "----" },
+  { name: "————", split: (s) => s.split(/—{4,}/), join: "————" },
+  { name: "——", split: (s) => s.split(/—{2,}/), join: "——" },
+  { name: "Tab", split: (s) => s.split(/\t+/), join: "\t" },
+  { name: "|", split: (s) => s.split(/[|｜]+/), join: "|" },
+  { name: ";", split: (s) => s.split(/[;；]+/), join: ";" },
+  { name: ",", split: (s) => s.split(/[,，]+/), join: "," },
+  { name: "--", split: (s) => s.split(/--/), join: "--" },
+  { name: "空格", split: (s) => s.split(/[ \u3000]+/), join: " " },
+]
+
+export function splitCredentialLine(rawLine) {
+  const line = String(rawLine ?? "").replace(/^\uFEFF/, "").trim()
+  if (!line) return { delimiter: "", join: "----", parts: [] }
+  let fallback = null
+  for (const spec of DELIMITER_SPECS) {
+    const parts = spec.split(line)
+    if (parts.length < 3) continue
+    const first = parts[0].trim()
+    if (EMAIL_RE.test(first)) {
+      return { delimiter: spec.name, join: spec.join, parts }
+    }
+    if (!fallback) fallback = { delimiter: spec.name, join: spec.join, parts }
+  }
+  if (fallback) return fallback
+  return { delimiter: "", join: "----", parts: [line] }
+}
+
 export function parseTripletLine(rawLine) {
-  const line = String(rawLine ?? "").trim()
-  if (!line) throw new Error("请输入 账号----密码----2FA（可选第4段 ----邮箱取码URL）")
-  const parts = line.split("----")
+  const line = String(rawLine ?? "").replace(/^\uFEFF/, "").trim()
+  if (!line) {
+    throw new Error("请输入 邮箱 + 密码 + 2FA（可选第4列邮箱验证地址，或 clientId + refreshToken）")
+  }
+  const { delimiter, join, parts: rawParts } = splitCredentialLine(line)
+  const parts = rawParts.slice()
+  while (parts.length > 3 && !parts[parts.length - 1].trim()) parts.pop()
   if (parts.length < 3) {
-    throw new Error("格式不正确，请使用：账号----密码----2FA密钥（或 账号----密码----2FA密钥----邮箱取码URL）")
+    throw new Error(
+      "格式不正确，请使用：邮箱 + 密码 + 2FA（可选第4列邮箱验证地址，或 clientId + refreshToken；自动识别 ---- / ———— / —— / -- / Tab / 竖线 / 分号 / 逗号 / 空格）",
+    )
   }
 
   const email = parts[0].trim()
+  const n = parts.length
+  const last = parts[n - 1].trim()
+  const prev = n >= 2 ? parts[n - 2].trim() : ""
+
   let password = ""
   let totpRaw = ""
   let emailCodeUrl = ""
+  let msClientId = ""
+  let msRefreshToken = ""
 
-  const lastPart = parts[parts.length - 1].trim()
-  if (isHttpUrl(lastPart)) {
-    emailCodeUrl = lastPart
-    if (parts.length >= 4) {
-      totpRaw = parts[parts.length - 2].trim()
-      password = parts.slice(1, -2).join("----")
+  if (n >= 5 && isUuid(prev) && isLikelyRefreshToken(last)) {
+    // 5+ columns: email + password + 2fa + clientId + refreshToken
+    msClientId = prev
+    msRefreshToken = last
+    totpRaw = parts[n - 3].trim()
+    password = parts.slice(1, n - 3).join(join)
+  } else if (n >= 4 && isUuid(prev) && isLikelyRefreshToken(last)) {
+    // 4 columns: email + password + clientId + refreshToken
+    msClientId = prev
+    msRefreshToken = last
+    totpRaw = ""
+    password = parts.slice(1, n - 2).join(join)
+  } else if (isHttpUrl(last)) {
+    emailCodeUrl = last
+    if (n >= 4) {
+      totpRaw = prev
+      password = parts.slice(1, n - 2).join(join)
     } else {
-      // 3-part format without 2FA: email----password----emailCodeUrl
+      // 3 columns: email + password + emailCodeUrl
       totpRaw = ""
       password = parts[1]
     }
+  } else if (n >= 4 && isHttpUrl(prev) && isLikelyTotpSecret(last)) {
+    // Tolerate reversed tail order: email + password + emailCodeUrl + 2fa
+    emailCodeUrl = prev
+    totpRaw = last
+    password = parts.slice(1, n - 2).join(join)
   } else {
-    totpRaw = lastPart
-    password = parts.slice(1, -1).join("----")
+    totpRaw = last
+    password = parts.slice(1, n - 1).join(join)
   }
 
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  // Trim boundary whitespace for space/tab-like text imports while keeping exact password otherwise
+  if (delimiter === "Tab" || delimiter === "空格") {
+    password = password.trim()
+  }
+
+  if (!email || !EMAIL_RE.test(email)) {
     throw new Error(`邮箱格式不正确: ${email || "(空)"}`)
   }
   if (!password) {
@@ -139,7 +228,7 @@ export function parseTripletLine(rawLine) {
     totpSecret = cleanTotpSecret(totpRaw)
     // Validate Base32 decoding & TOTP generation upfront
     decodeBase32(totpSecret)
-  } else if (!emailCodeUrl) {
+  } else if (!emailCodeUrl && !(msClientId && msRefreshToken)) {
     throw new Error("2FA 密钥为空")
   }
 
@@ -149,13 +238,16 @@ export function parseTripletLine(rawLine) {
     password,
     totpSecret,
     emailCodeUrl,
+    msClientId,
+    msRefreshToken,
+    delimiter,
   }
 }
 
 export function parseTripletBatch(text) {
   const results = []
   const errors = []
-  const lines = String(text ?? "").split(/\r?\n/)
+  const lines = String(text ?? "").replace(/^\uFEFF/, "").split(/\r?\n/)
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim()
     if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue
@@ -168,17 +260,35 @@ export function parseTripletBatch(text) {
   return { results, errors }
 }
 
-export function formatTripletLine({ email, password, totpSecret, emailCodeUrl = "" }) {
-  const base = `${String(email || "").trim()}----${String(password || "")}----${totpSecret ? cleanTotpSecret(totpSecret) : ""}`
-  const url = String(emailCodeUrl || "").trim()
-  return url ? `${base}----${url}` : base
+export function formatTripletLine({
+  email,
+  password,
+  totpSecret = "",
+  emailCodeUrl = "",
+  msClientId = "",
+  msRefreshToken = "",
+}) {
+  const e = String(email || "").trim()
+  const p = String(password || "")
+  const t = totpSecret ? cleanTotpSecret(totpSecret) : ""
+  const u = String(emailCodeUrl || "").trim()
+  const cid = String(msClientId || "").trim()
+  const rtok = String(msRefreshToken || "").trim()
+
+  if (cid && rtok) {
+    return t ? `${e}----${p}----${t}----${cid}----${rtok}` : `${e}----${p}----${cid}----${rtok}`
+  }
+  if (u) {
+    return t ? `${e}----${p}----${t}----${u}` : `${e}----${p}----${u}`
+  }
+  return `${e}----${p}----${t}`
 }
 
 export function parseImportText(rawText) {
   const cleaned = String(rawText ?? "").replace(/^\uFEFF/, "").trim()
   if (!cleaned) return { results: [], errors: [] }
 
-  // Also accept JSON exports: [{ email, password, totpSecret }] or { accounts: [...] } or ["a----b----c"]
+  // Also accept JSON exports: [{ email, password, totpSecret, ... }] or { accounts: [...] } or ["a----b----c"]
   if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
     try {
       const parsed = JSON.parse(cleaned)
@@ -202,7 +312,16 @@ export function parseImportText(rawText) {
               const password = item.password ?? item.pass ?? ""
               const totp = item.totpSecret ?? item.totp ?? item.secret ?? item["2fa"] ?? ""
               const mailUrl = item.emailCodeUrl ?? item.codeUrl ?? item.mailUrl ?? item.getcode ?? ""
-              const line = mailUrl ? `${email}----${password}----${totp}----${mailUrl}` : `${email}----${password}----${totp}`
+              const msClientId = item.msClientId ?? item.clientId ?? item.client_id ?? ""
+              const msRefreshToken = item.msRefreshToken ?? item.refreshToken ?? item.refresh_token ?? ""
+              const line = formatTripletLine({
+                email,
+                password,
+                totpSecret: totp,
+                emailCodeUrl: mailUrl,
+                msClientId,
+                msRefreshToken,
+              })
               results.push(parseTripletLine(line))
             } else {
               throw new Error("无效的 JSON 条目")

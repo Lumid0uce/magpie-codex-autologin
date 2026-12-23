@@ -4,7 +4,7 @@ import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import { pollEmailVerificationCode } from "./email-code.mjs"
+import { hasMailCodeSource, pollAnyEmailVerificationCode } from "./email-code.mjs"
 import { copyToClipboard, showWindowsNotice } from "./notify.mjs"
 import {
   createPkceState,
@@ -403,6 +403,9 @@ async function runAutofillLoop({
   password,
   totpSecret,
   emailCodeUrl = "",
+  msClientId = "",
+  msRefreshToken = "",
+  onMsTokenRotated,
   loginStartedAtSec = 0,
   expectedPlan,
   signal,
@@ -427,6 +430,8 @@ async function runAutofillLoop({
   const triedEmailCodes = new Set()
   let emailOtpAttempts = 0
   let emailOtpAutoFailed = false
+  const canAutoFetchEmailOtp = hasMailCodeSource({ emailCodeUrl, msClientId, msRefreshToken })
+  let currentMsRefreshToken = msRefreshToken
 
   const ensureConnected = async () => {
     if (cdp && !cdp.closed) return cdp
@@ -520,23 +525,31 @@ async function runAutofillLoop({
         networkReloadCount = 0
         notifiedNetworkError = false
 
-        // On-demand email verification handling: ONLY query emailCodeUrl if OpenAI actually lands on email OTP!
+        // On-demand email verification handling: ONLY query mail URL / Outlook OAuth if OpenAI actually lands on email OTP!
         if (state.emailOtpRequired) {
-          if (emailCodeUrl && !emailOtpAutoFailed && emailOtpAttempts < 3) {
+          if (canAutoFetchEmailOtp && !emailOtpAutoFailed && emailOtpAttempts < 3) {
             emailOtpAttempts++
             appendLog(
               "browser",
               `${email}: email verification screen detected, fetching code on demand (${emailOtpAttempts}/3)`,
             )
             try {
-              const mailRes = await pollEmailVerificationCode(emailCodeUrl, {
+              const mailRes = await pollAnyEmailVerificationCode({
                 email,
+                emailCodeUrl,
+                msClientId,
+                msRefreshToken: currentMsRefreshToken,
                 minReceivedAtSec: loginStartedAtSec > 0 ? loginStartedAtSec - 20 : 0,
                 ignoreCodes: triedEmailCodes,
                 timeoutMs: 60_000,
                 pollIntervalMs: 3_000,
                 signal,
+                onTokenRotated: (nextTok) => {
+                  currentMsRefreshToken = nextTok
+                  if (typeof onMsTokenRotated === "function") onMsTokenRotated(nextTok)
+                },
               })
+              if (mailRes.refreshToken) currentMsRefreshToken = mailRes.refreshToken
               triedEmailCodes.add(mailRes.code)
               const latest = await client.evalJson(INSPECT_PAGE_EXPR).catch(() => null)
               if (latest && latest.emailOtpRequired) {
@@ -822,6 +835,9 @@ export async function performCodexIncognitoLogin({
   password,
   totpSecret = "",
   emailCodeUrl = "",
+  msClientId = "",
+  msRefreshToken = "",
+  onMsTokenRotated,
   mode = "autofill",
   expectedPlan = "",
   timeoutMs = 180_000,
@@ -868,7 +884,7 @@ export async function performCodexIncognitoLogin({
 
   appendLog(
     "browser",
-    `launching ${browser.kind} (${browser.incognitoFlag}, mode=${mode}, hasEmailCodeUrl=${Boolean(emailCodeUrl)}) for ${email}`,
+    `launching ${browser.kind} (${browser.incognitoFlag}, mode=${mode}, hasEmailCodeUrl=${Boolean(emailCodeUrl)}, hasMsOauth=${Boolean(msClientId && msRefreshToken)}) for ${email}`,
   )
   const child = spawn(browser.path, args, {
     stdio: "ignore",
@@ -913,6 +929,9 @@ export async function performCodexIncognitoLogin({
           password,
           totpSecret,
           emailCodeUrl,
+          msClientId,
+          msRefreshToken,
+          onMsTokenRotated,
           loginStartedAtSec,
           expectedPlan,
           signal: loopAbort.signal,

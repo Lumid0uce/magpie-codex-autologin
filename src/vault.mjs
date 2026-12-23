@@ -74,17 +74,31 @@ function writeVaultFile(data) {
   fs.renameSync(tmp, file)
 }
 
-export function upsertCredential({ email, password, totpSecret = "", emailCodeUrl = "", mode = "autofill", expectedPlan = "" }) {
+export function upsertCredential({
+  email,
+  password,
+  totpSecret = "",
+  emailCodeUrl = "",
+  msClientId = "",
+  msRefreshToken = "",
+  mode = "autofill",
+  expectedPlan = "",
+}) {
   const key = normalizeEmail(email)
   if (!key) throw new Error("邮箱不能为空")
   const vault = readVaultFile()
   const prev = vault.entries[key]
   const cleanUrl = String(emailCodeUrl || "").trim()
+  const cleanCid = String(msClientId || "").trim()
+  const cleanRtok = String(msRefreshToken || "").trim()
+  const hasMsOauth = Boolean(cleanCid && cleanRtok)
   const payload = JSON.stringify({
     email: key,
     password,
     totpSecret: String(totpSecret || ""),
     emailCodeUrl: cleanUrl,
+    msClientId: hasMsOauth ? cleanCid : "",
+    msRefreshToken: hasMsOauth ? cleanRtok : "",
   })
   const blob = dpapiEncryptText(payload)
   const now = new Date().toISOString()
@@ -94,6 +108,7 @@ export function upsertCredential({ email, password, totpSecret = "", emailCodeUr
     expectedPlan: expectedPlan || prev?.expectedPlan || "",
     hasTotp: Boolean(totpSecret),
     hasEmailCodeUrl: Boolean(cleanUrl),
+    hasMsOauth,
     blob,
     addedAt: prev?.addedAt || now,
     updatedAt: now,
@@ -101,9 +116,27 @@ export function upsertCredential({ email, password, totpSecret = "", emailCodeUr
   writeVaultFile(vault)
   appendLog(
     "vault",
-    `saved encrypted credentials for ${key} (mode=${vault.entries[key].mode}, totp=${Boolean(totpSecret)}, emailCodeUrl=${Boolean(cleanUrl)})`,
+    `saved encrypted credentials for ${key} (mode=${vault.entries[key].mode}, totp=${Boolean(totpSecret)}, emailCodeUrl=${Boolean(cleanUrl)}, msOauth=${hasMsOauth})`,
   )
   return { email: key, mode: vault.entries[key].mode }
+}
+
+export function updateCredentialMsRefreshToken(email, nextRefreshToken) {
+  const clean = String(nextRefreshToken || "").trim()
+  if (!clean) return false
+  const key = normalizeEmail(email)
+  const vault = readVaultFile()
+  const entry = vault.entries[key]
+  if (!entry || !entry.blob) return false
+  const secret = JSON.parse(dpapiDecryptText(entry.blob))
+  if (!secret.msClientId) return false
+  secret.msRefreshToken = clean
+  entry.blob = dpapiEncryptText(JSON.stringify(secret))
+  entry.hasMsOauth = true
+  entry.updatedAt = new Date().toISOString()
+  writeVaultFile(vault)
+  appendLog("vault", `rotated encrypted Microsoft OAuth refresh token for ${key}`)
+  return true
 }
 
 export function updateVaultMeta(email, patch) {
@@ -130,6 +163,8 @@ export function getCredential(email) {
     password: secret.password,
     totpSecret: secret.totpSecret || "",
     emailCodeUrl: secret.emailCodeUrl || "",
+    msClientId: secret.msClientId || "",
+    msRefreshToken: secret.msRefreshToken || "",
     mode: entry.mode || "autofill",
     expectedPlan: entry.expectedPlan || "",
     addedAt: entry.addedAt,
@@ -151,6 +186,7 @@ export function listVaultEntries() {
     expectedPlan: e.expectedPlan || "",
     hasTotp: e.hasTotp !== undefined ? Boolean(e.hasTotp) : true,
     hasEmailCodeUrl: Boolean(e.hasEmailCodeUrl),
+    hasMsOauth: Boolean(e.hasMsOauth),
     addedAt: e.addedAt || "",
     updatedAt: e.updatedAt || "",
   }))
@@ -175,6 +211,8 @@ export function exportAllCredentials(filterEmails = null) {
       password: secret.password,
       totpSecret: secret.totpSecret || "",
       emailCodeUrl: secret.emailCodeUrl || "",
+      msClientId: secret.msClientId || "",
+      msRefreshToken: secret.msRefreshToken || "",
       mode: entry.mode || "autofill",
       expectedPlan: entry.expectedPlan || "",
     })
