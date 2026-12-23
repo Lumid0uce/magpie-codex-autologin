@@ -27,7 +27,8 @@ process.env.MAGPIE_CODEX_PANEL_PORT = String(testPanelPort)
 const testExportDir = path.join(testCfgDir, "exports")
 process.env.MAGPIE_CODEX_EXPORT_DIR = testExportDir
 
-const { parseTripletLine, parseTripletBatch, parseImportText, generateTotp, normalizeEmail } = await import("../src/triplet.mjs")
+const { parseTripletLine, parseTripletBatch, parseImportText, formatTripletLine, generateTotp, normalizeEmail } = await import("../src/triplet.mjs")
+const { extractEmailCodeFromPayload, pollEmailVerificationCode } = await import("../src/email-code.mjs")
 const { upsertCredential, getCredential, listVaultEntries, exportAllCredentials, removeCredential } = await import("../src/vault.mjs")
 const {
   acquireReloginLock,
@@ -51,31 +52,109 @@ try {
   assert.equal(generateTotp(rfcSecret, 1111111109 * 1000, 30, 6).code, "081804")
   console.log("[PASS] RFC 6238 TOTP generator verified")
 
-  // 2. Triplet parsing & email normalization
+  // 2. Triplet & 4-part parsing, formatting & email normalization
   const p1 = parseTripletLine("Test.User@iCloud.com----Pass----With----Dashes----JBSWY3DPEHPK3PXP")
   assert.equal(p1.email, "test.user@icloud.com")
   assert.equal(p1.password, "Pass----With----Dashes")
   assert.equal(p1.totpSecret, "JBSWY3DPEHPK3PXP")
+  assert.equal(p1.emailCodeUrl, "")
+
+  const p4 = parseTripletLine(
+    "User.Name+tag123@iCloud.com----Pass----With----Dashes----JBSWY3DPEHPK3PXP----https://mail-api.example.test/v4/getcode?id=user.name@icloud.com",
+  )
+  assert.equal(p4.email, "user.name+tag123@icloud.com")
+  assert.equal(p4.password, "Pass----With----Dashes")
+  assert.equal(p4.totpSecret, "JBSWY3DPEHPK3PXP")
+  assert.equal(p4.emailCodeUrl, "https://mail-api.example.test/v4/getcode?id=user.name@icloud.com")
+  assert.equal(
+    formatTripletLine(p4),
+    "user.name+tag123@icloud.com----Pass----With----Dashes----JBSWY3DPEHPK3PXP----https://mail-api.example.test/v4/getcode?id=user.name@icloud.com",
+  )
+
+  const pMailOnly = parseTripletLine("mailonly@example.com----OnlyMailPass----https://mail-api.example.test/code")
+  assert.equal(pMailOnly.totpSecret, "")
+  assert.equal(pMailOnly.emailCodeUrl, "https://mail-api.example.test/code")
+
   assert.equal(normalizeEmail("Alice@Example.com · Team"), "alice@example.com")
   const batch = parseTripletBatch(`
     # comment
     a@example.com----pw1----JBSWY3DPEHPK3PXP
     badline
-    b@example.com----pw2----otpauth://totp/OpenAI:b?secret=JBSWY3DPEHPK3PXP
+    b@example.com----pw2----otpauth://totp/OpenAI:b?secret=JBSWY3DPEHPK3PXP----https://mail-api.example.test/b
   `)
   assert.equal(batch.results.length, 2)
+  assert.equal(batch.results[1].emailCodeUrl, "https://mail-api.example.test/b")
   assert.equal(batch.errors.length, 1)
-  console.log("[PASS] Triplet parser & batch parser verified")
+  console.log("[PASS] Triplet & 4-part parser / formatter verified")
 
-  // 3. Windows DPAPI encrypted vault roundtrip
-  upsertCredential({ email: "dpapi-test@example.com", password: "S3cret!@#Password", totpSecret: "JBSWY3DPEHPK3PXP", mode: "autofill" })
+  // 2b. On-demand email verification code parser & poller (icmail-shaped JSON + freshness + ignoreCodes)
+  const plainMail = extractEmailCodeFromPayload("Your temporary ChatGPT login code is 778899. Do not share.")
+  assert.equal(plainMail.code, "778899")
+
+  let pollHits = 0
+  const nowSec = Math.floor(Date.now() / 1000)
+  const mailApiPort = await getFreePort()
+  const mailApiServer = http.createServer((_req, res) => {
+    pollHits++
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" })
+    if (pollHits === 1) {
+      // Stale previous email code (older than login start) -> must be skipped
+      res.end(JSON.stringify({ ok: true, status: "received", kind: "code", code: "111111", received_at: nowSec - 600 }))
+    } else if (pollHits === 2) {
+      // Fresh code already tried -> must be skipped via ignoreCodes
+      res.end(JSON.stringify({ ok: true, status: "received", kind: "code", code: "222222", received_at: nowSec + 1 }))
+    } else {
+      // Fresh new code -> must be accepted
+      res.end(
+        JSON.stringify({
+          ok: true,
+          status: "received",
+          kind: "code",
+          code: "654321",
+          received_at: nowSec + 2,
+          subject: "Your temporary ChatGPT login code",
+        }),
+      )
+    }
+  })
+  await new Promise((r) => mailApiServer.listen(mailApiPort, "127.0.0.1", r))
+  try {
+    const polled = await pollEmailVerificationCode(`http://127.0.0.1:${mailApiPort}/api/free/v4/getcode?id=test@example.com`, {
+      email: "test@example.com",
+      minReceivedAtSec: nowSec - 20,
+      ignoreCodes: new Set(["222222"]),
+      timeoutMs: 5000,
+      pollIntervalMs: 80,
+      staleGraceMs: 4000,
+    })
+    assert.equal(polled.code, "654321")
+    assert.equal(pollHits, 3)
+  } finally {
+    mailApiServer.close()
+  }
+  console.log("[PASS] On-demand email code extraction & freshness polling verified")
+
+  // 3. Windows DPAPI encrypted vault roundtrip (including optional emailCodeUrl)
+  const fakeMailUrl = "https://mail-api.example.test/api/free/v4/getcode?id=dpapi-test@example.com"
+  upsertCredential({
+    email: "dpapi-test@example.com",
+    password: "S3cret!@#Password",
+    totpSecret: "JBSWY3DPEHPK3PXP",
+    emailCodeUrl: fakeMailUrl,
+    mode: "autofill",
+  })
   const rawVault = fs.readFileSync(path.join(testCfgDir, "codex-autologin", "vault.json"), "utf8")
   assert.ok(!rawVault.includes("S3cret!@#Password"), "password must never appear in plaintext on disk")
   assert.ok(!rawVault.includes("JBSWY3DPEHPK3PXP"), "totpSecret must never appear in plaintext on disk")
+  assert.ok(!rawVault.includes(fakeMailUrl), "emailCodeUrl must never appear in plaintext on disk")
   const loaded = getCredential("dpapi-test@example.com")
   assert.equal(loaded.password, "S3cret!@#Password")
   assert.equal(loaded.totpSecret, "JBSWY3DPEHPK3PXP")
-  assert.equal(listVaultEntries().length, 1)
+  assert.equal(loaded.emailCodeUrl, fakeMailUrl)
+  const vaultList = listVaultEntries()
+  assert.equal(vaultList.length, 1)
+  assert.equal(vaultList[0].hasTotp, true)
+  assert.equal(vaultList[0].hasEmailCodeUrl, true)
   assert.equal(removeCredential("dpapi-test@example.com"), true)
   console.log("[PASS] Windows DPAPI encrypted vault verified (zero plaintext on disk)")
 
@@ -141,11 +220,16 @@ try {
   })
   assert.equal(noTokRes.status, 403)
 
-  // Valid Origin:null + X-Panel-Token POST works
+  // Valid Origin:null + X-Panel-Token POST works (including optional 4th field emailCodeUrl)
+  const panelMailUrl = "https://mail-api.example.test/api/free/v4/getcode?id=panel-user@example.com"
   const enrollRes = await fetch(`http://127.0.0.1:${testPanelPort}/api/enroll`, {
     method: "POST",
     headers: { Origin: "null", "Content-Type": "application/json", "X-Panel-Token": token },
-    body: JSON.stringify({ text: "panel-user@example.com----MyPass123----JBSWY3DPEHPK3PXP", mode: "autofill", loginNow: false }),
+    body: JSON.stringify({
+      text: `panel-user@example.com----MyPass123----JBSWY3DPEHPK3PXP----${panelMailUrl}`,
+      mode: "autofill",
+      loginNow: false,
+    }),
   })
   assert.equal(enrollRes.status, 200)
   const enrollData = await enrollRes.json()
@@ -153,8 +237,16 @@ try {
 
   const stRes = await fetch(`http://127.0.0.1:${testPanelPort}/api/status`, { headers: { Origin: "null" } })
   assert.equal(stRes.status, 200)
-  const stData = await stRes.json()
-  assert.ok(stData.accounts.some((a) => a.email === "panel-user@example.com" && a.hasVault === true))
+  const stRaw = await stRes.text()
+  assert.ok(!stRaw.includes("MyPass123"), "/api/status must never leak password")
+  assert.ok(!stRaw.includes(panelMailUrl), "/api/status must never leak emailCodeUrl")
+  const stData = JSON.parse(stRaw)
+  assert.equal(typeof stData.hasCodexSnapshot, "boolean")
+  assert.ok(
+    stData.accounts.some(
+      (a) => a.email === "panel-user@example.com" && a.hasVault === true && a.hasTotp === true && a.hasEmailCodeUrl === true,
+    ),
+  )
 
   // 6b. Export & Import roundtrip (file export + CSRF guard + no plaintext leak in HTTP JSON + JSON/TXT import)
   const noTokExport = await fetch(`http://127.0.0.1:${testPanelPort}/api/export`, {
@@ -173,6 +265,7 @@ try {
   const expTextRaw = await expRes.text()
   assert.ok(!expTextRaw.includes("MyPass123"), "HTTP export response must not leak plaintext password")
   assert.ok(!expTextRaw.includes("JBSWY3DPEHPK3PXP"), "HTTP export response must not leak plaintext 2FA secret")
+  assert.ok(!expTextRaw.includes(panelMailUrl), "HTTP export response must not leak plaintext emailCodeUrl")
   const expData = JSON.parse(expTextRaw)
   assert.equal(expData.count, 1)
   assert.ok(expData.filePath && fs.existsSync(expData.filePath))
@@ -183,11 +276,13 @@ try {
   assert.equal(reParsedTxt.results[0].email, "panel-user@example.com")
   assert.equal(reParsedTxt.results[0].password, "MyPass123")
   assert.equal(reParsedTxt.results[0].totpSecret, "JBSWY3DPEHPK3PXP")
+  assert.equal(reParsedTxt.results[0].emailCodeUrl, panelMailUrl)
 
   const reParsedJson = parseImportText(JSON.stringify({ accounts: exportAllCredentials() }))
   assert.equal(reParsedJson.errors.length, 0)
   assert.equal(reParsedJson.results.length, 1)
   assert.equal(reParsedJson.results[0].password, "MyPass123")
+  assert.equal(reParsedJson.results[0].emailCodeUrl, panelMailUrl)
 
   console.log("[PASS] Embedded provider panel service (CORS, CSRF token, /api/enroll, /api/status, /api/export & import roundtrip) verified")
 
@@ -196,8 +291,27 @@ try {
   assert.ok(browser)
   const pagePort = await getFreePort()
   const cdpPort = await getFreePort()
-  const pageServer = http.createServer((_req, res) => {
+  const pageServer = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+    if (req.url === "/email-verification") {
+      res.end(`<!doctype html><html lang="zh-CN"><head><title>检查你的收件箱 - OpenAI</title></head><body>
+        <h1>检查你的收件箱</h1>
+        <p>输入我们刚刚向 test+tag@example.com 发送的验证码</p>
+        <label for="r1">验证码</label>
+        <input id="r1" type="text" />
+        <button type="submit">继续</button>
+        <button type="button">重新发送电子邮件</button>
+      </body></html>`)
+      return
+    }
+    if (req.url === "/mfa") {
+      res.end(`<!doctype html><html lang="zh-CN"><head><title>两步验证 - OpenAI</title></head><body>
+        <h1>输入身份验证器应用中的一次性代码</h1>
+        <input id="totp" type="text" autocomplete="one-time-code" />
+        <button type="submit">继续</button>
+      </body></html>`)
+      return
+    }
     res.end(`<!doctype html><html><body><input type="email" id="e" /><button type="submit">Continue</button></body></html>`)
   })
   await new Promise((r) => pageServer.listen(pagePort, "127.0.0.1", r))
@@ -259,6 +373,39 @@ try {
     await cdpCall("Input.insertText", { text: "cdp-ok@example.com" })
     const val = await cdpCall("Runtime.evaluate", { expression: "document.getElementById('e').value", returnByValue: true })
     assert.equal(val?.result?.value, "cdp-ok@example.com")
+
+    // 7a. Verify OpenAI Chinese /email-verification vs Authenticator TOTP page classification
+    await cdpCall("Page.navigate", { url: `http://127.0.0.1:${pagePort}/email-verification` })
+    let emailOtpState = null
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      const evalRes = await cdpCall("Runtime.evaluate", { expression: INSPECT_PAGE_EXPR, returnByValue: true }).catch(() => null)
+      const st = evalRes?.result?.value
+      if (st?.url?.includes("/email-verification") && st?.readyState === "complete") {
+        emailOtpState = st
+        break
+      }
+    }
+    assert.equal(emailOtpState?.emailOtpRequired, true, "INSPECT_PAGE_EXPR must classify /email-verification as emailOtpRequired")
+    assert.equal(emailOtpState?.otpCount, 1, "INSPECT_PAGE_EXPR must locate the floating-label 验证码 input")
+    assert.equal(emailOtpState?.emailCount, 0, "email verification box must not be mistaken for email address input")
+    assert.equal(emailOtpState?.humanChallenge, false)
+
+    await cdpCall("Page.navigate", { url: `http://127.0.0.1:${pagePort}/mfa` })
+    let mfaState = null
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      const evalRes = await cdpCall("Runtime.evaluate", { expression: INSPECT_PAGE_EXPR, returnByValue: true }).catch(() => null)
+      const st = evalRes?.result?.value
+      if (st?.url?.includes("/mfa") && st?.readyState === "complete") {
+        mfaState = st
+        break
+      }
+    }
+    assert.equal(mfaState?.emailOtpRequired, false, "Authenticator TOTP page must not be classified as emailOtpRequired")
+    assert.equal(mfaState?.otpCount, 1)
+    assert.equal(mfaState?.mentionsAuthenticator, true)
+    console.log("[PASS] Email verification (/email-verification) vs Authenticator TOTP classification verified")
 
     // 7b. Verify Chromium/Edge network error page detection (e.g. ERR_CONNECTION_CLOSED / REFUSED)
     const closedPort = await getFreePort()

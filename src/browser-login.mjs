@@ -4,6 +4,7 @@ import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { pollEmailVerificationCode } from "./email-code.mjs"
 import { copyToClipboard, showWindowsNotice } from "./notify.mjs"
 import {
   createPkceState,
@@ -187,25 +188,34 @@ export const INSPECT_PAGE_EXPR = `(() => {
   const humanChallenge = challengeIframe || challengeDom || challengeText;
 
   // 2) Detect email OTP screen (distinct from authenticator app TOTP)
+  const isEmailVerifyUrl = /\\/email-verification\\b|\\/verify-email\\b|\\/email-otp\\b/i.test(url);
   const visibleInputs = Array.from(document.querySelectorAll("input")).filter(isVisible);
-  const emailInputs = visibleInputs.filter((i) => {
+  const emailInputs = isEmailVerifyUrl ? [] : visibleInputs.filter((i) => {
     const t = (i.type || "").toLowerCase();
     const name = ((i.name || "") + " " + (i.id || "") + " " + (i.autocomplete || "") + " " + (i.placeholder || "")).toLowerCase();
+    if (/otp|totp|code|token|passcode|verification|验证码/.test(name)) return false;
     return t === "email" || ((t === "text" || t === "") && /email|username|邮箱|电子邮件/.test(name));
   });
   const passwordInputs = visibleInputs.filter((i) => (i.type || "").toLowerCase() === "password");
-  const otpInputs = visibleInputs.filter((i) => {
+  let otpInputs = visibleInputs.filter((i) => {
     const t = (i.type || "").toLowerCase();
-    const meta = ((i.name || "") + " " + (i.id || "") + " " + (i.autocomplete || "") + " " + (i.placeholder || "") + " " + (i.inputMode || "") + " " + (i.getAttribute("aria-label") || "")).toLowerCase();
     if (t === "password" || t === "email" || t === "checkbox" || t === "radio" || t === "hidden" || t === "submit") return false;
+    const labelText = i.labels ? Array.from(i.labels).map((l) => l.innerText || "").join(" ") : "";
+    const meta = ((i.name || "") + " " + (i.id || "") + " " + (i.autocomplete || "") + " " + (i.placeholder || "") + " " + (i.inputMode || "") + " " + (i.getAttribute("aria-label") || "") + " " + labelText).toLowerCase();
     if (i.autocomplete === "one-time-code" || /otp|totp|code|token|passcode|verification|验证码|一次性代码/.test(meta)) return true;
     if ((i.maxLength === 1 || i.maxLength === 6) && (t === "tel" || t === "number" || t === "text" || i.inputMode === "numeric")) return true;
     return false;
   });
+  if (otpInputs.length === 0 && isEmailVerifyUrl) {
+    otpInputs = visibleInputs.filter((i) => {
+      const t = (i.type || "").toLowerCase();
+      return t !== "password" && t !== "email" && t !== "checkbox" && t !== "radio" && t !== "hidden" && t !== "submit";
+    });
+  }
 
-  const mentionsEmailCode = /check your email|we sent a (code|verification)|emailed you|sent to your email|email code|enter the code we sent to|已向您的邮箱发送|查收邮箱|邮箱验证码/.test(lowText);
+  const mentionsEmailCode = /check your inbox|check your email|resend email|we just sent|we sent a (code|verification)|emailed you|sent to your email|email code|enter the code we sent to|检查你的收件箱|检查您的收件箱|查收你的收件箱|查收邮箱|重新发送电子邮件|重新发送邮件|发送的验证码|已向您的邮箱发送|已向你的邮箱发送|邮箱验证码/.test(lowText);
   const mentionsAuthenticator = /authenticator|2-step|two-factor|one-time code|totp|身份验证器|验证器应用|两步验证/.test(lowText);
-  const emailOtpRequired = otpInputs.length > 0 && mentionsEmailCode && !mentionsAuthenticator;
+  const emailOtpRequired = otpInputs.length > 0 && (isEmailVerifyUrl || (mentionsEmailCode && !mentionsAuthenticator));
 
   // 3) Detect fatal credential error messages
   const errorEl = Array.from(document.querySelectorAll("[role='alert'], .error, [class*='error'], [data-error]"))
@@ -334,7 +344,71 @@ async function clickButtonMatching(cdp, regexSource) {
   })()`)
 }
 
-async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef }) {
+async function fillOtpCode(client, otpCount, code, signal) {
+  let ok = false
+  if (otpCount >= 6) {
+    const focusedFirst = await client.evalJson(`(() => {
+      const isVisible = (el) => {
+        if (!el || el.disabled) return false;
+        const s = getComputedStyle(el);
+        if (s.display === "none" || s.visibility === "hidden" || Number(s.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 4 && r.height > 4;
+      };
+      const boxes = Array.from(document.querySelectorAll("input")).filter(isVisible).filter((i) => {
+        const t = (i.type || "").toLowerCase();
+        if (t === "password" || t === "email" || t === "checkbox" || t === "radio" || t === "hidden" || t === "submit") return false;
+        return i.maxLength === 1 || i.autocomplete === "one-time-code" || i.inputMode === "numeric";
+      });
+      if (!boxes[0]) return false;
+      boxes[0].focus();
+      return true;
+    })()`)
+    if (focusedFirst) {
+      for (let idx = 0; idx < code.length; idx++) {
+        await client.send("Input.insertText", { text: code[idx] })
+        await sleep(70, signal)
+      }
+      ok = true
+    }
+  } else {
+    ok = await focusAndInsertText(
+      client,
+      `(isVisible) => {
+        const candidates = Array.from(document.querySelectorAll("input")).filter(isVisible).filter((i) => {
+          const t = (i.type || "").toLowerCase();
+          return t !== "password" && t !== "email" && t !== "checkbox" && t !== "radio" && t !== "hidden" && t !== "submit";
+        });
+        const matched = candidates.find((i) => {
+          const labelText = i.labels ? Array.from(i.labels).map((l) => l.innerText || "").join(" ") : "";
+          const m = ((i.name || "") + " " + (i.id || "") + " " + (i.autocomplete || "") + " " + (i.placeholder || "") + " " + (i.inputMode || "") + " " + (i.getAttribute("aria-label") || "") + " " + labelText).toLowerCase();
+          return i.autocomplete === "one-time-code" || /otp|totp|code|token|passcode|verification|验证码|一次性代码/.test(m) || i.maxLength === 1 || i.maxLength === 6;
+        });
+        return matched || candidates[0] || null;
+      }`,
+      code,
+    )
+  }
+  if (ok) {
+    await sleep(450, signal)
+    await clickPrimarySubmit(client)
+  }
+  return ok
+}
+
+async function runAutofillLoop({
+  debugPort,
+  authUrl,
+  email,
+  password,
+  totpSecret,
+  emailCodeUrl = "",
+  loginStartedAtSec = 0,
+  expectedPlan,
+  signal,
+  stopRef,
+  cdpConnectedRef,
+}) {
   let cdp = null
   let emailFilled = false
   let emailFilledAt = 0
@@ -347,8 +421,12 @@ async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret
   let notifiedNetworkError = false
   let notifiedChallenge = false
   let notifiedEmailOtp = false
+  let notifiedMissingTotp = false
   let notifiedWorkspace = false
   let lastErrorAt = 0
+  const triedEmailCodes = new Set()
+  let emailOtpAttempts = 0
+  let emailOtpAutoFailed = false
 
   const ensureConnected = async () => {
     if (cdp && !cdp.closed) return cdp
@@ -384,28 +462,6 @@ async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret
           await sleep(1000, signal)
           continue
         }
-
-        // Email OTP requires manual user input from mailbox
-        if (state.emailOtpRequired) {
-          if (!notifiedEmailOtp) {
-            notifiedEmailOtp = true
-            appendLog("browser", `${email}: email OTP verification required, waiting for user`)
-            showWindowsNotice("需要邮箱验证码", `账号 ${email} 触发了邮箱一次性验证码，请在无痕窗口中输入邮箱收到的验证码。`)
-          }
-          await sleep(1000, signal)
-          continue
-        }
-
-        // Fatal credential error check
-        if (state.credentialError && (emailFilled || passwordFilled || lastTotpCounter >= 0)) {
-          if (!lastErrorAt) lastErrorAt = Date.now()
-          if (Date.now() - lastErrorAt > 1500) {
-            throw new Error(`OpenAI 页面提示登录失败: ${state.credentialError}`)
-          }
-          await sleep(600, signal)
-          continue
-        }
-        lastErrorAt = 0
 
         // Auto-reload transient Chromium/Edge network error pages (e.g. ERR_CONNECTION_CLOSED over proxy)
         // Checked BEFORE origin guard because Chromium renders network error pages under chrome-error://chromewebdata/
@@ -464,6 +520,66 @@ async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret
         networkReloadCount = 0
         notifiedNetworkError = false
 
+        // On-demand email verification handling: ONLY query emailCodeUrl if OpenAI actually lands on email OTP!
+        if (state.emailOtpRequired) {
+          if (emailCodeUrl && !emailOtpAutoFailed && emailOtpAttempts < 3) {
+            emailOtpAttempts++
+            appendLog(
+              "browser",
+              `${email}: email verification screen detected, fetching code on demand (${emailOtpAttempts}/3)`,
+            )
+            try {
+              const mailRes = await pollEmailVerificationCode(emailCodeUrl, {
+                email,
+                minReceivedAtSec: loginStartedAtSec > 0 ? loginStartedAtSec - 20 : 0,
+                ignoreCodes: triedEmailCodes,
+                timeoutMs: 60_000,
+                pollIntervalMs: 3_000,
+                signal,
+              })
+              triedEmailCodes.add(mailRes.code)
+              const latest = await client.evalJson(INSPECT_PAGE_EXPR).catch(() => null)
+              if (latest && latest.emailOtpRequired) {
+                appendLog("browser", `${email}: filling email verification code (boxes=${latest.otpCount})`)
+                await fillOtpCode(client, latest.otpCount, mailRes.code, signal)
+                await sleep(2500, signal)
+              }
+              continue
+            } catch (err) {
+              if (err?.name === "AbortError" || signal?.aborted || stopRef.done) return
+              emailOtpAutoFailed = true
+              appendLog("browser", `${email}: on-demand email code fetch failed: ${err?.message || err}`)
+              if (!notifiedEmailOtp) {
+                notifiedEmailOtp = true
+                showWindowsNotice(
+                  "自动获取邮箱验证码失败",
+                  `账号 ${email} 自动拉取邮箱验证码失败（${err?.message || err}），请在无痕窗口中手动输入验证码。`,
+                )
+              }
+              await sleep(1000, signal)
+              continue
+            }
+          }
+          if (!notifiedEmailOtp) {
+            notifiedEmailOtp = true
+            appendLog("browser", `${email}: email OTP verification required, waiting for user`)
+            showWindowsNotice("需要邮箱验证码", `账号 ${email} 触发了邮箱一次性验证码，请在无痕窗口中输入邮箱收到的验证码。`)
+          }
+          await sleep(1000, signal)
+          continue
+        }
+
+        // Fatal credential error check (excluding email OTP screen where user/retry can re-enter code)
+        if (state.credentialError && (emailFilled || passwordFilled || lastTotpCounter >= 0)) {
+          if (!lastErrorAt) lastErrorAt = Date.now()
+          if (Date.now() - lastErrorAt > 1500) {
+            throw new Error(`OpenAI 页面提示登录失败: ${state.credentialError}`)
+          }
+          await sleep(600, signal)
+          continue
+        }
+        lastErrorAt = 0
+
         // Detect broken CDN load (bare unstyled HTML where CSS/JS from cdn.oaistatic.com dropped over proxy)
         if (state.stylesheetCount === 0 && (state.emailCount > 0 || state.passwordCount > 0) && reloadCount < 2) {
           reloadCount++
@@ -486,6 +602,7 @@ async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret
             `(isVisible) => Array.from(document.querySelectorAll("input")).filter(isVisible).find((i) => {
               const t = (i.type || "").toLowerCase();
               const m = ((i.name || "") + " " + (i.id || "") + " " + (i.autocomplete || "") + " " + (i.placeholder || "")).toLowerCase();
+              if (/otp|totp|code|token|passcode|verification|验证码/.test(m)) return false;
               return t === "email" || ((t === "text" || t === "") && /email|username|邮箱|电子邮件/.test(m));
             })`,
             email,
@@ -540,51 +657,21 @@ async function runAutofillLoop({ debugPort, authUrl, email, password, totpSecret
 
         // Step 3b: Authenticator TOTP 6-digit input (supports both single input and 6-box split inputs)
         if (state.otpCount > 0) {
+          if (!totpSecret) {
+            if (!notifiedMissingTotp) {
+              notifiedMissingTotp = true
+              appendLog("browser", `${email}: OTP input detected without stored TOTP secret, waiting for user`)
+              showWindowsNotice("需要手动输入验证码", `账号 ${email} 未保存 2FA 密钥，请在无痕窗口中手动输入验证码。`)
+            }
+            await sleep(1000, signal)
+            continue
+          }
           const fresh = await waitFreshTotp(totpSecret, 5, signal)
           if (fresh.counter !== lastTotpCounter) {
             appendLog("browser", `${email}: filling TOTP code (boxes=${state.otpCount}, remaining=${fresh.remainingSec}s)`)
-            let ok = false
-            if (state.otpCount >= 6) {
-              const focusedFirst = await client.evalJson(`(() => {
-                const isVisible = (el) => {
-                  if (!el || el.disabled) return false;
-                  const s = getComputedStyle(el);
-                  if (s.display === "none" || s.visibility === "hidden" || Number(s.opacity) === 0) return false;
-                  const r = el.getBoundingClientRect();
-                  return r.width > 4 && r.height > 4;
-                };
-                const boxes = Array.from(document.querySelectorAll("input")).filter(isVisible).filter((i) => {
-                  const t = (i.type || "").toLowerCase();
-                  if (t === "password" || t === "email" || t === "checkbox" || t === "radio" || t === "hidden" || t === "submit") return false;
-                  return i.maxLength === 1 || i.autocomplete === "one-time-code" || i.inputMode === "numeric";
-                });
-                if (!boxes[0]) return false;
-                boxes[0].focus();
-                return true;
-              })()`)
-              if (focusedFirst) {
-                for (let idx = 0; idx < fresh.code.length; idx++) {
-                  await client.send("Input.insertText", { text: fresh.code[idx] })
-                  await sleep(70, signal)
-                }
-                ok = true
-              }
-            } else {
-              ok = await focusAndInsertText(
-                client,
-                `(isVisible) => Array.from(document.querySelectorAll("input")).filter(isVisible).find((i) => {
-                  const t = (i.type || "").toLowerCase();
-                  if (t === "password" || t === "email" || t === "checkbox" || t === "radio" || t === "hidden" || t === "submit") return false;
-                  const m = ((i.name || "") + " " + (i.id || "") + " " + (i.autocomplete || "") + " " + (i.placeholder || "") + " " + (i.inputMode || "")).toLowerCase();
-                  return i.autocomplete === "one-time-code" || /otp|totp|code|token|passcode|verification|验证码/.test(m) || i.maxLength === 1 || i.maxLength === 6;
-                })`,
-                fresh.code,
-              )
-            }
+            const ok = await fillOtpCode(client, state.otpCount, fresh.code, signal)
             if (ok) {
               lastTotpCounter = fresh.counter
-              await sleep(450, signal)
-              await clickPrimarySubmit(client)
             }
           }
           await sleep(1000, signal)
@@ -733,7 +820,8 @@ async function watchBrowserClosed({ profileTag, debugPort, mode, stopRef, signal
 export async function performCodexIncognitoLogin({
   email,
   password,
-  totpSecret,
+  totpSecret = "",
+  emailCodeUrl = "",
   mode = "autofill",
   expectedPlan = "",
   timeoutMs = 180_000,
@@ -745,6 +833,7 @@ export async function performCodexIncognitoLogin({
     throw new Error("未检测到 Edge / Chrome / Chromium 浏览器，可通过环境变量 MAGPIE_CODEX_BROWSER 指定路径")
   }
 
+  const loginStartedAtSec = Math.floor(Date.now() / 1000)
   const pkce = createPkceState()
   const callbackServer = await startOAuthCallbackServer(pkce.state, { timeoutMs, signal })
   const profileTag = `magpie-codex-incognito-${crypto.randomBytes(6).toString("hex")}`
@@ -777,7 +866,10 @@ export async function performCodexIncognitoLogin({
   }
   args.push(pkce.authUrl)
 
-  appendLog("browser", `launching ${browser.kind} (${browser.incognitoFlag}, mode=${mode}) for ${email}`)
+  appendLog(
+    "browser",
+    `launching ${browser.kind} (${browser.incognitoFlag}, mode=${mode}, hasEmailCodeUrl=${Boolean(emailCodeUrl)}) for ${email}`,
+  )
   const child = spawn(browser.path, args, {
     stdio: "ignore",
     windowsHide: false,
@@ -785,15 +877,26 @@ export async function performCodexIncognitoLogin({
 
   if (mode === "manual") {
     copyToClipboard(email)
-    const totp = generateTotp(totpSecret)
-    showWindowsNotice(
-      "已打开无痕登录窗口（手动辅助）",
-      `邮箱已复制到剪贴板；当前 6 位 2FA 码：${totp.code}（剩余 ${totp.remainingSec}s）`,
-    )
+    if (totpSecret) {
+      const totp = generateTotp(totpSecret)
+      showWindowsNotice(
+        "已打开无痕登录窗口（手动辅助）",
+        `邮箱已复制到剪贴板；当前 6 位 2FA 码：${totp.code}（剩余 ${totp.remainingSec}s）`,
+      )
+    } else {
+      showWindowsNotice(
+        "已打开无痕登录窗口（手动辅助）",
+        `邮箱已复制到剪贴板；如需邮箱验证码，可在面板点「获取并复制邮箱码」。`,
+      )
+    }
   }
 
   const stopRef = { done: false }
   const cdpConnectedRef = { value: false }
+  const loopAbort = new AbortController()
+  const onOuterAbort = () => loopAbort.abort()
+  if (signal?.aborted) loopAbort.abort()
+  else signal?.addEventListener("abort", onOuterAbort, { once: true })
 
   if (typeof onStarted === "function") {
     try {
@@ -803,10 +906,29 @@ export async function performCodexIncognitoLogin({
 
   const autofillPromise =
     mode === "autofill"
-      ? runAutofillLoop({ debugPort, authUrl: pkce.authUrl, email, password, totpSecret, expectedPlan, signal, stopRef, cdpConnectedRef })
+      ? runAutofillLoop({
+          debugPort,
+          authUrl: pkce.authUrl,
+          email,
+          password,
+          totpSecret,
+          emailCodeUrl,
+          loginStartedAtSec,
+          expectedPlan,
+          signal: loopAbort.signal,
+          stopRef,
+          cdpConnectedRef,
+        })
       : Promise.resolve()
 
-  const closedWatchPromise = watchBrowserClosed({ profileTag, debugPort, mode, stopRef, signal, cdpConnectedRef })
+  const closedWatchPromise = watchBrowserClosed({
+    profileTag,
+    debugPort,
+    mode,
+    stopRef,
+    signal: loopAbort.signal,
+    cdpConnectedRef,
+  })
 
   try {
     const code = await Promise.race([
@@ -815,6 +937,7 @@ export async function performCodexIncognitoLogin({
       autofillPromise.then(() => new Promise(() => {})), // only reject early on fatal credential error
     ])
     stopRef.done = true
+    loopAbort.abort()
 
     const tokens = await exchangeCodeForTokens(code, pkce.verifier, signal)
     const importOutput = importTokensToMagpieCodex(tokens)
@@ -825,6 +948,8 @@ export async function performCodexIncognitoLogin({
     }
   } finally {
     stopRef.done = true
+    loopAbort.abort()
+    signal?.removeEventListener("abort", onOuterAbort)
     callbackServer.close()
     if (debugPort) {
       try {

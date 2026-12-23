@@ -345,7 +345,7 @@ export function queryMagpieCodexAccounts() {
   const res = spawnSync(bin, ["accounts", "codex", "--json"], {
     encoding: "utf8",
     windowsHide: true,
-    timeout: 20_000,
+    timeout: 45_000,
   })
   if (res.error || res.status !== 0) {
     return []
@@ -353,7 +353,7 @@ export function queryMagpieCodexAccounts() {
   return parseCodexAccountsJson(res.stdout)
 }
 
-export function queryMagpieCodexAccountsAsync(timeoutMs = 20_000) {
+export function queryMagpieCodexAccountsAsync(timeoutMs = 45_000) {
   return new Promise((resolve) => {
     const bin = resolveMagpieBin()
     let settled = false

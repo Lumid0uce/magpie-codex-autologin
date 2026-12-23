@@ -4,6 +4,7 @@ import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
+import { fetchEmailCodeOnce } from "./email-code.mjs"
 import { copyToClipboard } from "./notify.mjs"
 import { queryMagpieCodexAccountsAsync } from "./oauth.mjs"
 import { renderPanelHtml } from "./panel-ui.mjs"
@@ -55,7 +56,7 @@ let codexInflight = null
 
 function triggerCodexRefresh() {
   if (codexInflight) return codexInflight
-  codexInflight = queryMagpieCodexAccountsAsync(20_000)
+  codexInflight = queryMagpieCodexAccountsAsync(45_000)
     .then((arr) => {
       if (Array.isArray(arr)) {
         codexCache = { accounts: arr, at: Date.now() }
@@ -68,20 +69,35 @@ function triggerCodexRefresh() {
   return codexInflight
 }
 
-async function getCodexAccountsFast({ forceRefresh = false, maxWaitMs = 2500 } = {}) {
-  const fresh = codexCache.accounts !== null && Date.now() - codexCache.at < CODEX_CACHE_TTL_MS
+function latestStateSuccessMs(state) {
+  let latest = 0
+  for (const rec of Object.values(state?.accounts || {})) {
+    if (!rec?.lastSuccessAt) continue
+    const ms = Date.parse(rec.lastSuccessAt)
+    if (Number.isFinite(ms) && ms > latest) latest = ms
+  }
+  return latest
+}
+
+async function getCodexAccountsFast({ forceRefresh = false, maxWaitMs = 2500, minFreshAt = 0 } = {}) {
+  const fresh =
+    codexCache.accounts !== null &&
+    Date.now() - codexCache.at < CODEX_CACHE_TTL_MS &&
+    (minFreshAt <= 0 || codexCache.at >= minFreshAt)
   if (!forceRefresh && fresh) {
-    return { accounts: codexCache.accounts, refreshing: false }
+    return { accounts: codexCache.accounts, refreshing: false, hasSnapshot: true }
   }
   const p = triggerCodexRefresh()
   if (codexCache.accounts !== null && !forceRefresh) {
     // Stale-while-revalidate: answer immediately with cached accounts while refreshing asynchronously
-    return { accounts: codexCache.accounts, refreshing: true }
+    return { accounts: codexCache.accounts, refreshing: true, hasSnapshot: true }
   }
   // Cold start or explicit refresh: wait briefly (non-blocking) without ever hanging the UI
   const raced = await Promise.race([
-    p.then((accounts) => ({ accounts, refreshing: false })),
-    new Promise((r) => setTimeout(() => r({ accounts: codexCache.accounts || [], refreshing: true }), maxWaitMs)),
+    p.then((accounts) => ({ accounts, refreshing: false, hasSnapshot: codexCache.accounts !== null })),
+    new Promise((r) =>
+      setTimeout(() => r({ accounts: codexCache.accounts || [], refreshing: true, hasSnapshot: codexCache.accounts !== null }), maxWaitMs),
+    ),
   ])
   return raced
 }
@@ -151,9 +167,10 @@ function sendJson(res, status, obj) {
 }
 
 async function buildStatusPayload({ forceRefresh = false } = {}) {
-  const { accounts: codexAccounts, refreshing } = await getCodexAccountsFast({ forceRefresh })
-  const vaultEntries = listVaultEntries()
   const state = readState()
+  const minFreshAt = latestStateSuccessMs(state)
+  const { accounts: codexAccounts, refreshing, hasSnapshot } = await getCodexAccountsFast({ forceRefresh, minFreshAt })
+  const vaultEntries = listVaultEntries()
   const activeLock = readActiveLock()
   const config = readPluginOptions()
   const now = Date.now()
@@ -169,6 +186,8 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
       active: Boolean(a.active),
       isLapsed: Boolean(a.isLapsed),
       hasVault: false,
+      hasTotp: false,
+      hasEmailCodeUrl: false,
       mode: "autofill",
     })
   }
@@ -177,6 +196,8 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
     const existing = byEmail.get(v.email)
     if (existing) {
       existing.hasVault = true
+      existing.hasTotp = Boolean(v.hasTotp)
+      existing.hasEmailCodeUrl = Boolean(v.hasEmailCodeUrl)
       existing.mode = v.mode || "autofill"
     } else {
       byEmail.set(v.email, {
@@ -187,6 +208,8 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
         active: false,
         isLapsed: false,
         hasVault: true,
+        hasTotp: Boolean(v.hasTotp),
+        hasEmailCodeUrl: Boolean(v.hasEmailCodeUrl),
         mode: v.mode || "autofill",
       })
     }
@@ -220,6 +243,7 @@ async function buildStatusPayload({ forceRefresh = false } = {}) {
     activeLock,
     queueCount: state.queue.length,
     refreshing,
+    hasCodexSnapshot: Boolean(hasSnapshot),
     accounts,
   }
 }
@@ -278,6 +302,7 @@ export async function startPanelServer(options = {}) {
               email: item.email,
               password: item.password,
               totpSecret: item.totpSecret,
+              emailCodeUrl: item.emailCodeUrl || "",
               mode,
               expectedPlan: matched?.plan || "",
             })
@@ -373,9 +398,27 @@ export async function startPanelServer(options = {}) {
             return
           }
           if (step === "totp") {
+            if (!cred.totpSecret) {
+              sendJson(res, 400, { error: "该账号未保存 2FA 密钥" })
+              return
+            }
             const totp = generateTotp(cred.totpSecret)
             copyToClipboard(totp.code)
             sendJson(res, 200, { ok: true, message: `已复制 6 位 2FA 码：${totp.code}（剩余 ${totp.remainingSec}s）` })
+            return
+          }
+          if (step === "email-code") {
+            if (!cred.emailCodeUrl) {
+              sendJson(res, 400, { error: "该账号未保存邮箱取码链接" })
+              return
+            }
+            const mailRes = await fetchEmailCodeOnce(cred.emailCodeUrl)
+            if (!mailRes.code) {
+              sendJson(res, 404, { error: "邮箱取码接口暂未收到 6 位验证码，请稍后再试" })
+              return
+            }
+            copyToClipboard(mailRes.code)
+            sendJson(res, 200, { ok: true, message: `已获取并复制 6 位邮箱验证码：${mailRes.code}` })
             return
           }
           sendJson(res, 400, { error: "未知的复制步骤" })
@@ -398,7 +441,7 @@ export async function startPanelServer(options = {}) {
               ok: true,
               action: "clipboard",
               count: creds.length,
-              message: `已复制 ${creds.length} 个账号的「账号----密码----2FA」到剪贴板（发给朋友或粘到另一台电脑导入后各自独立登录，互不顶号）。`,
+              message: `已复制 ${creds.length} 个账号凭据到剪贴板（发给朋友或粘到另一台电脑导入后各自独立登录，互不顶号）。`,
             })
             return
           }
@@ -408,7 +451,7 @@ export async function startPanelServer(options = {}) {
           const filePath = path.join(dir, fileName)
           const header = [
             `# Magpie ChatGPT 2FA Auto-Login Export (${new Date().toISOString()})`,
-            "# Format: email----password----2fa_secret (one per line)",
+            "# Format: email----password----2fa_secret (optional 4th field: ----email_code_url)",
             "# Tip: Import on each computer and sign in independently so OpenAI refresh tokens never conflict.",
             "",
           ].join("\r\n")

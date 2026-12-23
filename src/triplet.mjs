@@ -87,16 +87,45 @@ export async function waitFreshTotp(secret, minRemainingSec = 5, signal) {
   return generateTotp(secret)
 }
 
+export function isHttpUrl(raw) {
+  const s = String(raw ?? "").trim()
+  if (!/^https?:\/\//i.test(s)) return false
+  try {
+    const u = new URL(s)
+    return u.protocol === "http:" || u.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
 export function parseTripletLine(rawLine) {
   const line = String(rawLine ?? "").trim()
-  if (!line) throw new Error("请输入 账号----密码----2FA")
+  if (!line) throw new Error("请输入 账号----密码----2FA（可选第4段 ----邮箱取码URL）")
   const parts = line.split("----")
   if (parts.length < 3) {
-    throw new Error("格式不正确，请使用：账号----密码----2FA密钥")
+    throw new Error("格式不正确，请使用：账号----密码----2FA密钥（或 账号----密码----2FA密钥----邮箱取码URL）")
   }
+
   const email = parts[0].trim()
-  const totpRaw = parts[parts.length - 1].trim()
-  const password = parts.slice(1, -1).join("----")
+  let password = ""
+  let totpRaw = ""
+  let emailCodeUrl = ""
+
+  const lastPart = parts[parts.length - 1].trim()
+  if (isHttpUrl(lastPart)) {
+    emailCodeUrl = lastPart
+    if (parts.length >= 4) {
+      totpRaw = parts[parts.length - 2].trim()
+      password = parts.slice(1, -2).join("----")
+    } else {
+      // 3-part format without 2FA: email----password----emailCodeUrl
+      totpRaw = ""
+      password = parts[1]
+    }
+  } else {
+    totpRaw = lastPart
+    password = parts.slice(1, -1).join("----")
+  }
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new Error(`邮箱格式不正确: ${email || "(空)"}`)
@@ -104,15 +133,22 @@ export function parseTripletLine(rawLine) {
   if (!password) {
     throw new Error("密码不能为空")
   }
-  const totpSecret = cleanTotpSecret(totpRaw)
-  // Validate Base32 decoding & TOTP generation upfront
-  decodeBase32(totpSecret)
+
+  let totpSecret = ""
+  if (totpRaw && !/^(-|none|null|无)$/i.test(totpRaw)) {
+    totpSecret = cleanTotpSecret(totpRaw)
+    // Validate Base32 decoding & TOTP generation upfront
+    decodeBase32(totpSecret)
+  } else if (!emailCodeUrl) {
+    throw new Error("2FA 密钥为空")
+  }
 
   return {
     email: email.toLowerCase(),
     displayEmail: email,
     password,
     totpSecret,
+    emailCodeUrl,
   }
 }
 
@@ -132,8 +168,10 @@ export function parseTripletBatch(text) {
   return { results, errors }
 }
 
-export function formatTripletLine({ email, password, totpSecret }) {
-  return `${String(email || "").trim()}----${String(password || "")}----${cleanTotpSecret(totpSecret)}`
+export function formatTripletLine({ email, password, totpSecret, emailCodeUrl = "" }) {
+  const base = `${String(email || "").trim()}----${String(password || "")}----${totpSecret ? cleanTotpSecret(totpSecret) : ""}`
+  const url = String(emailCodeUrl || "").trim()
+  return url ? `${base}----${url}` : base
 }
 
 export function parseImportText(rawText) {
@@ -163,7 +201,9 @@ export function parseImportText(rawText) {
               const email = item.email ?? item.account ?? item.username ?? ""
               const password = item.password ?? item.pass ?? ""
               const totp = item.totpSecret ?? item.totp ?? item.secret ?? item["2fa"] ?? ""
-              results.push(parseTripletLine(`${email}----${password}----${totp}`))
+              const mailUrl = item.emailCodeUrl ?? item.codeUrl ?? item.mailUrl ?? item.getcode ?? ""
+              const line = mailUrl ? `${email}----${password}----${totp}----${mailUrl}` : `${email}----${password}----${totp}`
+              results.push(parseTripletLine(line))
             } else {
               throw new Error("无效的 JSON 条目")
             }

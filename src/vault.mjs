@@ -74,24 +74,35 @@ function writeVaultFile(data) {
   fs.renameSync(tmp, file)
 }
 
-export function upsertCredential({ email, password, totpSecret, mode = "autofill", expectedPlan = "" }) {
+export function upsertCredential({ email, password, totpSecret = "", emailCodeUrl = "", mode = "autofill", expectedPlan = "" }) {
   const key = normalizeEmail(email)
   if (!key) throw new Error("邮箱不能为空")
   const vault = readVaultFile()
   const prev = vault.entries[key]
-  const payload = JSON.stringify({ email: key, password, totpSecret })
+  const cleanUrl = String(emailCodeUrl || "").trim()
+  const payload = JSON.stringify({
+    email: key,
+    password,
+    totpSecret: String(totpSecret || ""),
+    emailCodeUrl: cleanUrl,
+  })
   const blob = dpapiEncryptText(payload)
   const now = new Date().toISOString()
   vault.entries[key] = {
     email: key,
     mode: mode === "manual" ? "manual" : "autofill",
     expectedPlan: expectedPlan || prev?.expectedPlan || "",
+    hasTotp: Boolean(totpSecret),
+    hasEmailCodeUrl: Boolean(cleanUrl),
     blob,
     addedAt: prev?.addedAt || now,
     updatedAt: now,
   }
   writeVaultFile(vault)
-  appendLog("vault", `saved encrypted credentials for ${key} (mode=${vault.entries[key].mode})`)
+  appendLog(
+    "vault",
+    `saved encrypted credentials for ${key} (mode=${vault.entries[key].mode}, totp=${Boolean(totpSecret)}, emailCodeUrl=${Boolean(cleanUrl)})`,
+  )
   return { email: key, mode: vault.entries[key].mode }
 }
 
@@ -117,7 +128,8 @@ export function getCredential(email) {
   return {
     email: key,
     password: secret.password,
-    totpSecret: secret.totpSecret,
+    totpSecret: secret.totpSecret || "",
+    emailCodeUrl: secret.emailCodeUrl || "",
     mode: entry.mode || "autofill",
     expectedPlan: entry.expectedPlan || "",
     addedAt: entry.addedAt,
@@ -137,6 +149,8 @@ export function listVaultEntries() {
     email: e.email,
     mode: e.mode || "autofill",
     expectedPlan: e.expectedPlan || "",
+    hasTotp: e.hasTotp !== undefined ? Boolean(e.hasTotp) : true,
+    hasEmailCodeUrl: Boolean(e.hasEmailCodeUrl),
     addedAt: e.addedAt || "",
     updatedAt: e.updatedAt || "",
   }))
@@ -159,7 +173,8 @@ export function exportAllCredentials(filterEmails = null) {
     out.push({
       email: normalizeEmail(entry.email),
       password: secret.password,
-      totpSecret: secret.totpSecret,
+      totpSecret: secret.totpSecret || "",
+      emailCodeUrl: secret.emailCodeUrl || "",
       mode: entry.mode || "autofill",
       expectedPlan: entry.expectedPlan || "",
     })

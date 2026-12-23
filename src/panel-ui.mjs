@@ -336,6 +336,11 @@ export function renderPanelHtml(panelToken, port) {
     background: color-mix(in srgb, var(--green) 11%, transparent);
     border-color: color-mix(in srgb, var(--green) 26%, transparent);
   }
+  .pill.mail {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  }
   .pill.lapsed {
     color: var(--red);
     background: color-mix(in srgb, var(--red) 11%, transparent);
@@ -369,7 +374,7 @@ export function renderPanelHtml(panelToken, port) {
 </head>
 <body>
 <div class="stack" id="root">
-  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA 密钥（支持多行，或直接拖入 .txt / .json 文件）&#10;例如：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
+  <textarea id="triplets" placeholder="粘贴 账号----密码----2FA（可选第4段 ----邮箱取码URL；支持多行或拖入 .txt / .json 文件）&#10;例如：user@icloud.com----Password123----BASE32TOTPSECRET" spellcheck="false"></textarea>
   <input type="file" id="fileImport" accept=".txt,.csv,.json,text/plain" hidden>
 
   <div class="toolbar">
@@ -401,6 +406,7 @@ export function renderPanelHtml(panelToken, port) {
       <button type="button" class="btn" id="btnCopyEmail">复制邮箱</button>
       <button type="button" class="btn" id="btnCopyPass">复制密码</button>
       <button type="button" class="btn accent-soft" id="btnCopyTotp">复制 6 位 2FA</button>
+      <button type="button" class="btn accent-soft" id="btnCopyEmailCode" hidden>获取并复制邮箱码</button>
     </div>
   </div>
   <div id="exportBanner" class="banner" hidden>
@@ -499,6 +505,7 @@ export function renderPanelHtml(panelToken, port) {
   const btnCopyEmail = $("btnCopyEmail");
   const btnCopyPass = $("btnCopyPass");
   const btnCopyTotp = $("btnCopyTotp");
+  const btnCopyEmailCode = $("btnCopyEmailCode");
   const msgBanner = $("msgBanner");
   const accountsEl = $("accounts");
   const filterBtns = Array.from(document.querySelectorAll("#filterSeg button"));
@@ -510,6 +517,8 @@ export function renderPanelHtml(panelToken, port) {
   let lastData = null;
   let pollTimer = null;
   let confirmDeleteEmail = "";
+  let wasBusy = false;
+  let postBusyRefreshed = false;
 
   function setModeUI(mode) {
     currentMode = mode === "manual" ? "manual" : "autofill";
@@ -564,7 +573,7 @@ export function renderPanelHtml(panelToken, port) {
       return;
     }
     exportText.textContent =
-      "将从本机 DPAPI 解密并导出全部 " + vaultCount + " 个已托管账号（明文 账号----密码----2FA）。" +
+      "将从本机 DPAPI 解密并导出全部 " + vaultCount + " 个已托管账号（明文 账号----密码----2FA，含可选邮箱取码链接）。" +
       "发给朋友或迁移电脑时，请对方导入后各自无痕登录，拿独立登录态就不会互相顶号。";
     exportBanner.hidden = false;
     sendHeight();
@@ -600,23 +609,43 @@ export function renderPanelHtml(panelToken, port) {
       setModeUI(cfg.autoFill === false ? "manual" : "autofill");
     }
 
+    const rows = Array.isArray(data.accounts) ? data.accounts : [];
     const active = data.activeLock;
     const queueCount = Number(data.queueCount || 0);
     if (active && active.email) {
-      const modeTag = cfg.autoFill === false ? "【纯手动模式：不会自动填表，如需自动填请点上方「自动填表无痕」】" : "【自动填表模式：正在自动填邮箱 / 密码 / 6位 2FA】";
+      wasBusy = true;
+      postBusyRefreshed = false;
+      const activeRow = rows.find((r) => r.email === active.email);
+      const hasMailApi = Boolean(activeRow && activeRow.hasEmailCodeUrl);
+      const modeTag = cfg.autoFill === false
+        ? "【纯手动模式：不会自动填表，如需自动填请点上方「自动填表无痕」】"
+        : (hasMailApi
+            ? "【自动填表模式：自动填邮箱 / 密码 / 2FA；如最后触发邮箱验证才按需拉取邮箱码】"
+            : "【自动填表模式：正在自动填邮箱 / 密码 / 6位 2FA】");
       busyText.textContent =
         "正在为 " + formatEmail(active.email) + " 拉起无痕窗口登录… " + modeTag +
         (queueCount > 0 ? "（队列还有 " + queueCount + " 个等待）" : "") +
-        " 如出现人机验证、邮箱验证码或工作空间选择，请在无痕窗口中手动完成。";
+        " 如出现人机验证、未配置接码的邮箱验证或工作空间选择，请在无痕窗口中手动完成。";
+      btnCopyTotp.hidden = Boolean(activeRow && activeRow.hasVault && activeRow.hasTotp === false);
+      btnCopyEmailCode.hidden = !hasMailApi;
       busyBanner.hidden = false;
       startPolling();
     } else {
       busyBanner.hidden = true;
-      if (!data.refreshing) stopPolling();
-      else startPolling();
+      btnCopyEmailCode.hidden = true;
+      if (wasBusy && !postBusyRefreshed) {
+        wasBusy = false;
+        postBusyRefreshed = true;
+        showMsg("无痕登录队列已完成；若上方 Magpie 原生 ChatGPT 账号列表未自动刷新，请点右上角 ↻ 或关闭重开弹窗。", "ok");
+        startPolling();
+        setTimeout(() => refresh(true), 250);
+      } else if (!data.refreshing) {
+        stopPolling();
+      } else {
+        startPolling();
+      }
     }
 
-    const rows = Array.isArray(data.accounts) ? data.accounts : [];
     const vaultCount = rows.filter((r) => r.hasVault).length;
     const lapsedCount = rows.filter((r) => r.isLapsed).length;
     const lapsedVaultCount = rows.filter((r) => r.isLapsed && r.hasVault).length;
@@ -682,11 +711,17 @@ export function renderPanelHtml(panelToken, port) {
         pc.textContent = r.plan === "team" ? "ChatGPT Team" : r.plan === "plus" ? "ChatGPT Plus" : r.plan;
         top.append(pc);
       }
-      if (r.hasVault) {
+      if (r.hasVault && r.hasTotp !== false) {
         const vc = document.createElement("span");
         vc.className = "pill vault";
         vc.textContent = "已存 2FA";
         top.append(vc);
+      }
+      if (r.hasVault && r.hasEmailCodeUrl) {
+        const mc = document.createElement("span");
+        mc.className = "pill mail";
+        mc.textContent = "邮箱接码";
+        top.append(mc);
       }
       if (r.isLapsed) {
         const lc = document.createElement("span");
@@ -695,8 +730,13 @@ export function renderPanelHtml(panelToken, port) {
         top.append(lc);
       } else if (!r.inCodex) {
         const nc = document.createElement("span");
-        nc.className = "pill warn";
-        nc.textContent = "未入池";
+        if (!data.hasCodexSnapshot && data.refreshing) {
+          nc.className = "pill";
+          nc.textContent = "同步中…";
+        } else {
+          nc.className = "pill warn";
+          nc.textContent = "未入池";
+        }
         top.append(nc);
       }
       if (r.paused) {
@@ -1001,6 +1041,7 @@ export function renderPanelHtml(panelToken, port) {
   btnCopyEmail.onclick = () => copyActiveStep("email");
   btnCopyPass.onclick = () => copyActiveStep("password");
   btnCopyTotp.onclick = () => copyActiveStep("totp");
+  btnCopyEmailCode.onclick = () => copyActiveStep("email-code");
 
   chkAutoRelogin.onchange = syncConfig;
   chkEnding.onchange = syncConfig;

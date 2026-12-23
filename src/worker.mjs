@@ -73,6 +73,7 @@ async function processOne(email, force) {
       email: cred.email,
       password: cred.password,
       totpSecret: cred.totpSecret,
+      emailCodeUrl: cred.emailCodeUrl || "",
       mode: effectiveMode,
       expectedPlan,
       timeoutMs: 180_000,
